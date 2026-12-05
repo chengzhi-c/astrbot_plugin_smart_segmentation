@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -19,7 +18,7 @@ from .chain_utils import (
     replace_plain_text_chain,
 )
 from .errors import brief_exception
-from .follow_up import FollowUpDispatcher
+from .follow_up import SENT_TEXTS_EXTRA_KEY, FollowUpDispatcher
 from .segmentation import (
     clean_segment_head,
     clean_segment_tail,
@@ -32,10 +31,6 @@ from .settings import SegmentationSettings, load_settings
 if TYPE_CHECKING:
     from .streaming.patches import StreamingPatchManager
 
-
-# 宿主 send_message_to_user 写进事件 extra 的「已发往当前会话的纯文本」。
-# RespondStage 用它抑制重复回复；换链后 get_plain_text() 只剩首段，比对不再命中。
-_SENT_TEXTS_EXTRA_KEY = "_send_message_to_user_current_session_plain_texts"
 
 # 宿主 RespondStage 在流式回复结束后置位：之后再出现的结果一律不再发送。
 _STREAMING_FINISHED_EXTRA_KEY = "_streaming_finished"
@@ -56,7 +51,6 @@ class SmartSegmentationPlugin(Star):
         self._instance_token = uuid4().hex
         self._segmenter = OutboundSegmenter(context)
         self._follow_ups = FollowUpDispatcher(
-            context,
             is_enabled=lambda: self._get_settings() is not None,
         )
         self._streaming: StreamingPatchManager | None = None
@@ -85,24 +79,15 @@ class SmartSegmentationPlugin(Star):
 
     @staticmethod
     def _host_already_sent_texts(event: AstrMessageEvent) -> list[str]:
-        texts = event.get_extra(_SENT_TEXTS_EXTRA_KEY, None)
+        texts = event.get_extra(SENT_TEXTS_EXTRA_KEY, None)
         if not isinstance(texts, (list, tuple)):
             return []
         return [str(text or "").strip() for text in texts]
 
-    def _host_segmented_reply_enabled(self, event: AstrMessageEvent) -> bool:
-        """宿主内置分段回复开启时让位。
-
-        宿主在装饰钩子之后对我们换好的首段再按标点切一次（它的长度阈值只决定宿主
-        自己切不切，管不到我们换链之后的短首段），段数膨胀、分段边界被销毁、补发还
-        被宿主的逐条间隔拖后。宿主没有单条结果的开关，只能在调用侧整体让位。
-        """
-        if event.get_platform_name() in _HOST_SEGMENT_EXEMPT_PLATFORMS:
-            return False
+    def _host_platform_settings(self, event: AstrMessageEvent) -> dict:
         try:
             config = self.context.get_config(event.unified_msg_origin)
-            platform_settings = config.get("platform_settings", {}) or {}
-            segmented = platform_settings.get("segmented_reply", {}) or {}
+            return config.get("platform_settings", {}) or {}
         except Exception as exc:
             if not self._warned_host_config_error:
                 self._warned_host_config_error = True
@@ -111,8 +96,7 @@ class SmartSegmentationPlugin(Star):
                     "若宿主已开启内置分段会出现双重切分: %s",
                     brief_exception(exc),
                 )
-            return False
-        return bool(isinstance(segmented, dict) and segmented.get("enable"))
+            return {}
 
     def _ensure_streaming(self) -> StreamingPatchManager:
         if self._streaming is None:
@@ -183,23 +167,49 @@ class SmartSegmentationPlugin(Star):
             ).lower()
         )
 
-        def apply_outbound_text() -> None:
-            """有 think 原文时把链归一成剥离后的正文。"""
-            if has_thinking_marker:
-                replace_plain_text_chain(result, outbound_text)
+        def clean_text(text: str) -> str:
+            if settings.head_clean_enabled:
+                text = clean_segment_head(text, settings.head_clean_marks)
+            if settings.tail_clean_enabled:
+                text = clean_segment_tail(text, settings.tail_clean_marks)
+            return text
+
+        def apply_outbound_text(*, clean: bool = True) -> None:
+            text = clean_text(outbound_text) if clean else outbound_text
+            if not has_visible_text(text):
+                result.chain.clear()
+            elif has_thinking_marker or text != outbound_text:
+                replace_plain_text_chain(result, text)
 
         if not has_visible_text(outbound_text):
             # 能走到这里的一定是纯文本链（非纯文本链在 is_model_text_result 就被
             # 挡回、链原样留给宿主），所以清链只吞掉 think/零宽这类空回复。
             result.chain.clear()
             return
+        platform_settings = self._host_platform_settings(event)
+        reply_prefix = platform_settings.get("reply_prefix", "") or ""
+        if self._already_sent(event, result, outbound_text, reply_prefix):
+            return
         if is_guarded:
             apply_outbound_text()
             return
-        if self._already_sent(event, result, outbound_text, apply_outbound_text):
+
+        platform_name = event.get_platform_name()
+        if platform_name == "wecom_ai_bot" or (
+            platform_name == "weixin_official_account"
+            and not hasattr(event, "message_out")
+            and not event.message_obj.raw_message.get("active_send_mode", False)
+        ):
+            # 固定 stream.id 的终止响应、旧版微信被动回复的 Future 都只能完成一次。
+            apply_outbound_text()
             return
 
-        if self._host_segmented_reply_enabled(event):
+        segmented = platform_settings.get("segmented_reply", {}) or {}
+        if (
+            platform_name not in _HOST_SEGMENT_EXEMPT_PLATFORMS
+            and isinstance(segmented, dict)
+            and segmented.get("enable")
+        ):
             if not self._warned_builtin_segmentation:
                 self._warned_builtin_segmentation = True
                 logger.warning(
@@ -208,35 +218,25 @@ class SmartSegmentationPlugin(Star):
                     "请在 AstrBot 配置 → 平台设置 → 分段回复 中关闭它。",
                 )
             # 让位时也要摘掉 think 原文：宿主会直接按链文本切分发给用户。
-            # 原文命中「已发文本」的情形已在上一步 return（改链会让宿主抑制失效）。
             apply_outbound_text()
             return
 
         if self._stopping:
             # 停止中不要再打一次分段模型：既浪费额度，也会拖住卸载。
-            apply_outbound_text()
+            apply_outbound_text(clean=False)
             return
         segments = await self._segmenter.segment(event, outbound_text, settings)
-        if not segments:
-            apply_outbound_text()
-            return
         if self._stopping or self._get_settings() is None:
             # 停止或禁用可能落在模型调用期间；此时换链会让后续段被丢弃。
             logger.debug("智能分段跳过：插件已停止或禁用")
+            apply_outbound_text(clean=False)
+            return
+        if not segments:
             apply_outbound_text()
             return
 
         # 内容校验完成后再清理，否则删掉逗号会被判为模型改写而退回本地分段。
-        if settings.head_clean_enabled:
-            segments = [
-                clean_segment_head(segment, settings.head_clean_marks)
-                for segment in segments
-            ]
-        if settings.tail_clean_enabled:
-            segments = [
-                clean_segment_tail(segment, settings.tail_clean_marks)
-                for segment in segments
-            ]
+        segments = [clean_text(segment) for segment in segments]
 
         # 长度截断可能位于小数、代码或 URL 中间，必须在校验和首尾清理之后做。
         segments = [
@@ -245,7 +245,10 @@ class SmartSegmentationPlugin(Star):
             if has_visible_text(segment)
         ]
         sent_texts = self._host_already_sent_texts(event)
-        while segments and segments[0].strip() in sent_texts:
+        while segments and (
+            segments[0].strip() in sent_texts
+            or (reply_prefix + segments[0]).strip() in sent_texts
+        ):
             segments.pop(0)
         if not segments:
             result.chain.clear()
@@ -258,7 +261,6 @@ class SmartSegmentationPlugin(Star):
 
         pending_id = self._follow_ups.register(
             event=event,
-            session=event.unified_msg_origin,
             segments=segments,
             settings=settings,
         )
@@ -275,23 +277,24 @@ class SmartSegmentationPlugin(Star):
         event: AstrMessageEvent,
         result: MessageEventResult,
         outbound_text: str,
-        apply_outbound_text: Callable[[], None],
+        reply_prefix: str,
     ) -> bool:
-        """结果已由 ``send_message_to_user`` 发往当前会话时跳过分段。
-
-        原文命中时不动链：宿主自己的比对能命中，换文本反而让抑制失效。只有剥离
-        think 后的正文命中时才归一链，避免把 think 原文发出去。
-        """
+        """已送达的结果清空，避免宿主添加前缀后再次发出。"""
         sent_texts = self._host_already_sent_texts(event)
         if not sent_texts:
             return False
-        plain_text = result.get_plain_text().strip()
-        if plain_text and plain_text in sent_texts:
+        plain_text = result.get_plain_text()
+        if any(
+            text.strip() in sent_texts
+            for text in (
+                plain_text,
+                outbound_text,
+                reply_prefix + plain_text,
+                reply_prefix + outbound_text,
+            )
+        ):
             logger.debug("智能分段跳过：该文本已由 send_message_to_user 发出")
-            return True
-        if outbound_text in sent_texts:
-            logger.debug("智能分段跳过：正文已由 send_message_to_user 发出")
-            apply_outbound_text()
+            result.chain.clear()
             return True
         return False
 
@@ -316,10 +319,12 @@ class SmartSegmentationPlugin(Star):
         if not pending.first_send_delivered and not pending.first_send_failed:
             return
 
-        self._follow_ups.schedule(
+        task = self._follow_ups.schedule(
             pending,
             start_index=1 if pending.first_send_delivered else 0,
         )
+        if task is not None:
+            await task
 
     async def terminate(self) -> None:
         self._stopping = True

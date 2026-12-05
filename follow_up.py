@@ -12,9 +12,8 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from astrbot.api import logger
-from astrbot.api.event import MessageChain
+from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import At, Plain, Record, Reply
-from astrbot.api.star import Context
 
 from .bounds import PENDING_FOLLOW_UP_TTL_SECONDS, SHUTDOWN_TIMEOUT_SECONDS
 from .errors import brief_exception, is_caller_cancelled
@@ -31,6 +30,8 @@ _PENDING_RECORD_EXTRA_KEY = "smart_segmentation_pending_record"
 _APPLIED_EXTRA_KEY = "smart_segmentation_applied_result"
 _FIRST_SEND_DISPATCHER_EXTRA_KEY = "smart_segmentation_first_send_dispatcher"
 _FIRST_PLAIN_ATTR = "_smart_segmentation_first_plain"
+# 宿主与其他插件读取此列表，确认当前事件已发往当前会话的文本。
+SENT_TEXTS_EXTRA_KEY = "_send_message_to_user_current_session_plain_texts"
 
 
 @dataclass(slots=True)
@@ -41,22 +42,20 @@ class PendingFollowUp:
     delay_per_char: float
     delay_max: float
     expires_at: float
+    event: AstrMessageEvent
     first_send_delivered: bool = False
     first_send_failed: bool = False
     first_send_unknown: bool = False
     first_send_in_progress: bool = False
-    event: Any = None
     handoff: asyncio.Event | None = None
 
 
 class FollowUpDispatcher:
     def __init__(
         self,
-        context: Context,
         *,
         is_enabled: Callable[[], bool],
     ) -> None:
-        self._context = context
         self._is_enabled = is_enabled
         self._pending: dict[str, PendingFollowUp] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -107,9 +106,7 @@ class FollowUpDispatcher:
     def mark_pending(self, event: Any, pending_id: str, result: Any) -> None:
         event.set_extra(_PENDING_EXTRA_KEY, pending_id)
         event.set_extra(_PENDING_RECORD_EXTRA_KEY, self._pending[pending_id])
-        # 直接存对象、按身份判定：存 id() 会在 result 释放后地址被同一 event 上
-        # 的新 result 复用时，把新回复误判为已处理而静默跳过分段（agent 多步
-        # 循环每步都新建 MessageEventResult）。
+        # 保存对象，避免同一事件后续回复复用 id() 后被误判为已处理。
         event.set_extra(_APPLIED_EXTRA_KEY, result)
         # 宿主随后会原地加回复前缀，再将此文本复制到 TTS Record.text。
         setattr(
@@ -205,15 +202,14 @@ class FollowUpDispatcher:
     def register(
         self,
         *,
-        session: str,
+        event: AstrMessageEvent,
         segments: list[str],
         settings: SegmentationSettings,
-        event: Any = None,
     ) -> str:
         self.reap_expired()
         pending_id = uuid4().hex
         pending = PendingFollowUp(
-            session=session,
+            session=event.unified_msg_origin,
             segments=tuple(segments),
             delay_base=settings.delay_base,
             delay_per_char=settings.delay_per_char,
@@ -226,7 +222,7 @@ class FollowUpDispatcher:
 
     def _hold_pending(self, pending_id: str, pending: PendingFollowUp) -> None:
         self._pending[pending_id] = pending
-        if pending.event is not None and self._register_background_task is not None:
+        if self._register_background_task is not None:
             # 前台结束但交接钩子缺失时，宿主仍需能找到并停止这轮待补发内容。
             pending.handoff = asyncio.Event()
             waiter = asyncio.create_task(pending.handoff.wait())
@@ -246,10 +242,12 @@ class FollowUpDispatcher:
             pending.handoff.set()
         return pending
 
-    def schedule(self, pending: PendingFollowUp, *, start_index: int = 1) -> None:
+    def schedule(
+        self, pending: PendingFollowUp, *, start_index: int = 1
+    ) -> asyncio.Task[None] | None:
         if self._stopping:
-            return
-        self._track(
+            return None
+        return self._track(
             lambda: self._run(pending, start_index=start_index),
             pending.session,
             pending.event,
@@ -259,8 +257,8 @@ class FollowUpDispatcher:
         self,
         send: Callable[[], Coroutine[Any, Any, None]],
         session: str,
-        event: Any = None,
-    ) -> None:
+        event: AstrMessageEvent,
+    ) -> asyncio.Task[None]:
         """同会话串行发送；取消排队任务不影响其他轮次。"""
         lock = self._session_locks.setdefault(session, asyncio.Lock())
 
@@ -272,17 +270,12 @@ class FollowUpDispatcher:
 
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        if event is not None and self._register_background_task is not None:
+        if self._register_background_task is not None:
             self._register_background_task(event, task)
+        return task
 
     def reap_expired(self) -> None:
-        """回收过期 pending；首段已送达时只补发剩余段。
-
-        after_message_sent 是唯一的交接点，但它只代表发送流程结束：发送循环里的异常
-        宿主只记 error 日志，随后照样派发，所以不代表送达成功；第三方插件同样不保证
-        调它（主动回复插件遇 UNKNOWN 就不调），宿主 RespondStage 判空/去重时也会直接
-        return。只对已确认送达的首段补发余段；明确发送失败时恢复整轮，状态未知时丢弃。
-        """
+        """交接钩子缺失时回收记录；首段已送达则续发，明确失败则恢复整轮。"""
         if not self._pending:
             return
         now = time.monotonic()
@@ -296,11 +289,7 @@ class FollowUpDispatcher:
             self._deliver_orphan(item)
 
     def flush_stale(self, pending_id: str) -> None:
-        """回收没人认领的旧 pending（同一事件进入下一轮时用）。
-
-        对应 bug：上一轮结果链已被替换成首段，而 after_message_sent 根本没被调用
-        （例如装饰后被代次/停止检查抑制），旧回复不得因此重新发出。
-        """
+        """同一事件进入下一轮时，按首段送达状态处理旧记录。"""
         pending = self.discard(pending_id)
         if pending is not None:
             self._deliver_orphan(pending)
@@ -315,8 +304,7 @@ class FollowUpDispatcher:
             "智能分段:上一轮 %s 段未及时发出，已合并补发剩余内容",
             len(pending.segments) - start_index,
         )
-        # 必须排在同会话串行链后面：正常补发正在进行时插进去会把上一轮的 burst
-        # 打断（用户看到的消息顺序被打乱）。
+        # 与正常补发共用会话锁，保持发送顺序。
         self._track(
             lambda: self._run_orphan(pending, start_index=start_index),
             pending.session,
@@ -366,16 +354,10 @@ class FollowUpDispatcher:
                         await asyncio.sleep(delay)
                     if self._stopping or not self._is_enabled():
                         return
-                    sent = await self._context.send_message(
-                        pending.session,
-                        MessageChain([Plain(segment)]),
-                    )
+                    sent = await self._send_segment(pending, segment)
                     if not sent:
-                        # False 的语义是「没找到可用的平台」，合并重试同样发不出去，
-                        # 只会把真实原因掩盖成「发送失败」。
                         logger.warning(
-                            "智能分段补发失败:没有可用的平台适配器，剩余 %s 段未发送。"
-                            "请确认平台适配器已在运行",
+                            "智能分段补发被拒绝，剩余 %s 段未发送",
                             len(pending.segments) - index,
                         )
                         return
@@ -392,13 +374,25 @@ class FollowUpDispatcher:
                 )
                 await self._send_merged_remainder(pending, index + 1)
             except Exception as exc:
-                # send_message 抛错不能证明未提交，合并补发只包含后续段。
+                # 发送抛错时提交状态未知，合并补发只包含后续段。
                 logger.error(
                     "智能分段后台补发任务异常，当前段发送状态未知，后续 %s 段将合并补发，错误: %s",
                     len(pending.segments) - index - 1,
                     brief_exception(exc),
                 )
                 await self._send_merged_remainder(pending, index + 1)
+
+    async def _send_segment(self, pending: PendingFollowUp, segment: str) -> bool:
+        chain = MessageChain([Plain(segment)])
+        # 原事件保留被动回复所需的消息上下文；部分平台只支持这条发送通道。
+        sent = await pending.event.send(chain)
+        if sent is False:
+            return False
+        pending.event.set_extra(
+            SENT_TEXTS_EXTRA_KEY,
+            [*pending.event.get_extra(SENT_TEXTS_EXTRA_KEY, []), segment],
+        )
+        return True
 
     async def _send_merged_remainder(
         self,
@@ -415,12 +409,8 @@ class FollowUpDispatcher:
             if self._stopping or not self._is_enabled():
                 return
             try:
-                sent = await self._context.send_message(
-                    pending.session,
-                    MessageChain([Plain(segment)]),
-                )
-                if sent is False:
-                    logger.warning("智能分段剩余内容合并补发失败:没有可用的平台适配器")
+                if not await self._send_segment(pending, segment):
+                    logger.warning("智能分段剩余内容合并补发被拒绝")
                     return
             except asyncio.CancelledError:
                 if is_caller_cancelled():

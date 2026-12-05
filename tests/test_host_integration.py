@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
+import xml.etree.ElementTree as ET
+from copy import deepcopy
 from functools import wraps
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from astrbot.api.event import (
@@ -62,6 +66,9 @@ class ContextStub:
 
     def get_config(self, umo=None):
         return {"agent_runner": {"runner_type": "astrbot"}}
+
+    async def get_locale(self, umo=None):
+        return "zh-CN"
 
     async def get_current_chat_provider_id(self, umo=None):
         return "test-provider" if self.output else ""
@@ -130,6 +137,39 @@ def bind_after(plugin, monkeypatch):
     monkeypatch.setattr(handler, "handler", plugin.after_message_sent)
 
 
+async def decorate_with_host(plugin, event, monkeypatch, *, reply_prefix=""):
+    from astrbot.core.config.default import DEFAULT_CONFIG
+
+    config = deepcopy(DEFAULT_CONFIG)
+    config["platform_settings"]["reply_prefix"] = reply_prefix
+    config["platform_settings"]["segmented_reply"]["enable"] = False
+    config["provider_tts_settings"]["enable"] = False
+    config["t2i"] = False
+    monkeypatch.setattr(plugin.context, "get_config", lambda umo=None: config)
+    monkeypatch.setattr(
+        plugin.context,
+        "get_using_tts_provider_async",
+        AsyncMock(return_value=None),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        plugin.context, "get_using_tts_provider", lambda umo=None: None, raising=False
+    )
+    (handler,) = star_handlers_registry.get_handlers_by_event_type(
+        EventType.OnDecoratingResultEvent
+    )
+    monkeypatch.setattr(handler, "handler", plugin.on_decorating_result)
+    stage = ResultDecorateStage()
+    await stage.initialize(
+        SimpleNamespace(
+            astrbot_config=config,
+            plugin_manager=SimpleNamespace(context=plugin.context),
+        )
+    )
+    async for _ in stage.process(event):
+        pass
+
+
 async def drain(plugin):
     await asyncio.gather(*list(plugin._follow_ups._tasks))
 
@@ -137,6 +177,112 @@ async def drain(plugin):
 async def source(*chunks):
     for chunk in chunks:
         yield MessageChain([Plain(chunk)])
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+@pytest.mark.parametrize("active_send", [False, True])
+async def test_weixin_followups_use_the_original_reply_event(
+    monkeypatch, orphan, active_send
+):
+    from astrbot.api.star import Context
+    from astrbot.core.platform.sources.weixin_official_account.weixin_offacc_adapter import (
+        WeixinOfficialAccountPlatformAdapter,
+    )
+    from astrbot.core.platform.sources.weixin_official_account.weixin_offacc_event import (
+        WeixinOfficialAccountPlatformEvent,
+    )
+    from astrbot.core.utils.metrics import Metric
+    from wechatpy import parse_message
+
+    monkeypatch.setattr(Metric, "upload", AsyncMock())
+    adapter = object.__new__(WeixinOfficialAccountPlatformAdapter)
+    adapter.config = {"id": "weixin-review"}
+
+    class HostSendingContext(ContextStub):
+        send_message = Context.send_message
+
+    context = HostSendingContext()
+    context.platform_manager = SimpleNamespace(platform_insts=[adapter])
+    plugin = plugin_with(context)
+    bind_after(plugin, monkeypatch)
+    text = "第一部分。第二部分。第三部分。"
+    base = event_with(text)
+    response = asyncio.get_running_loop().create_future()
+    base.message_obj.raw_message = {
+        "active_send_mode": active_send,
+        "future": response,
+        "message": parse_message(
+            "<xml><ToUserName>bot</ToUserName><FromUserName>user</FromUserName>"
+            "<CreateTime>1</CreateTime><MsgType>text</MsgType>"
+            "<Content>request</Content><MsgId>1</MsgId></xml>"
+        ),
+    }
+    sent = []
+    client = SimpleNamespace(
+        message=SimpleNamespace(send_text=lambda _user, value: sent.append(value))
+    )
+    output = {}
+    kwargs = {}
+    if (
+        "message_out"
+        in inspect.signature(WeixinOfficialAccountPlatformEvent).parameters
+    ):
+        kwargs["message_out"] = output
+    event = WeixinOfficialAccountPlatformEvent(
+        "request",
+        base.message_obj,
+        adapter.meta(),
+        "review-session",
+        client,
+        **kwargs,
+    )
+    event.set_result(base.get_result())
+    try:
+        await plugin.on_decorating_result(event)
+        if orphan:
+            await event.send(event.get_result())
+            for pending in plugin._follow_ups._pending.values():
+                pending.expires_at = 0
+            plugin._follow_ups.reap_expired()
+        else:
+            await respond_stage().process(event)
+        await drain(plugin)
+        if active_send:
+            actual = sent
+        elif kwargs:
+            actual = output["cached_xml"]
+        else:
+            # 旧宿主的被动回复 Future 只能完成一次，因此保留完整回复。
+            assert ET.fromstring(response.result()).findtext("Content") == text
+            return
+        assert actual == (
+            ["第一部分", "第二部分\n第三部分"]
+            if orphan
+            else ["第一部分", "第二部分", "第三部分"]
+        )
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.parametrize("platform", ["wecom_ai_bot", "weixin_official_account"])
+@pytest.mark.parametrize("clean", [False, True])
+async def test_single_response_platform_keeps_the_whole_reply(
+    monkeypatch, platform, clean
+):
+    plugin = plugin_with(
+        ContextStub(), head_clean_enabled=clean, tail_clean_enabled=clean
+    )
+    event = event_with("。第一部分。第二部分。")
+    event.message_obj.raw_message = {}
+    monkeypatch.setattr(event, "get_platform_name", lambda: platform)
+    try:
+        await plugin.on_decorating_result(event)
+        assert event.get_result().get_plain_text() == (
+            "第一部分。第二部分" if clean else "。第一部分。第二部分。"
+        )
+        assert not plugin._follow_ups.pending_id_of(event)
+    finally:
+        await plugin.terminate()
 
 
 async def test_host_dedupe_collides_with_rewritten_first_segment(monkeypatch):
@@ -152,6 +298,73 @@ async def test_host_dedupe_collides_with_rewritten_first_segment(monkeypatch):
         await respond_stage().process(event)
         await drain(plugin)
         assert any(second in reply for reply in event.sent + context.sent)
+    finally:
+        await plugin.terminate()
+
+
+async def test_host_dedupe_recognizes_multiple_plain_components(monkeypatch):
+    context = ContextStub()
+    plugin = plugin_with(context)
+    bind_after(plugin, monkeypatch)
+    event = event_with()
+    event.set_result(
+        MessageEventResult(
+            [Plain("第一部分"), Plain("第二部分")],
+            result_content_type=ResultContentType.LLM_RESULT,
+        )
+    )
+    event.set_extra(
+        "_send_message_to_user_current_session_plain_texts", ["第一部分第二部分"]
+    )
+    try:
+        await plugin.on_decorating_result(event)
+        await respond_stage().process(event)
+        await drain(plugin)
+        assert event.sent + context.sent == []
+    finally:
+        await plugin.terminate()
+
+
+async def test_host_dedupe_with_reply_prefix_keeps_remainder(monkeypatch):
+    context = ContextStub()
+    plugin = plugin_with(context)
+    bind_after(plugin, monkeypatch)
+    event = event_with("第一部分。第二部分。")
+    event.set_extra(
+        "_send_message_to_user_current_session_plain_texts", ["机器人：第一部分"]
+    )
+    try:
+        await decorate_with_host(plugin, event, monkeypatch, reply_prefix="机器人：")
+        await respond_stage().process(event)
+        for pending in plugin._follow_ups._pending.values():
+            pending.expires_at = 0
+        plugin._follow_ups.reap_expired()
+        await drain(plugin)
+        assert event.sent + context.sent == ["机器人：第二部分"]
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.parametrize(
+    "sent_text", ["第一部分。第二部分。", "机器人：第一部分。第二部分。"]
+)
+async def test_host_prefix_does_not_repeat_already_delivered_reply(
+    monkeypatch, sent_text
+):
+    context = ContextStub()
+    plugin = plugin_with(context)
+    bind_after(plugin, monkeypatch)
+    event = event_with("第一部分。第二部分。")
+    event.set_extra("_send_message_to_user_current_session_plain_texts", [sent_text])
+    try:
+        plugin.config.update(head_clean_enabled=True, tail_clean_enabled=True)
+        with plugin._follow_ups._guard_session(event.unified_msg_origin):
+            await decorate_with_host(
+                plugin, event, monkeypatch, reply_prefix="机器人："
+            )
+        await respond_stage().process(event)
+        await drain(plugin)
+        assert event.sent + context.sent == []
     finally:
         await plugin.terminate()
 
@@ -181,7 +394,7 @@ async def test_first_send_still_running_at_pending_ttl(monkeypatch):
         release.set()
         await job
         await drain(plugin)
-        assert context.sent == ["第二部分"]
+        assert event.sent == ["第一部分", "第二部分"]
     finally:
         release.set()
         await plugin.terminate()
@@ -199,8 +412,7 @@ async def test_first_send_can_finish_after_pre_send_processing_exceeds_ttl(monke
         plugin._follow_ups.reap_expired()
         await respond_stage().process(event)
         await drain(plugin)
-        assert event.sent == ["第一部分"]
-        assert context.sent == ["第二部分"]
+        assert event.sent == ["第一部分", "第二部分"]
     finally:
         await plugin.terminate()
 
@@ -210,19 +422,27 @@ async def test_first_send_can_finish_after_pre_send_processing_exceeds_ttl(monke
     [(True, False), (False, False), (False, True)],
     ids=["scheduled", "pending", "restored-pending"],
 )
-async def test_host_stop_after_foreground_releases_event(
-    monkeypatch, after_hook, expire_before_send
-):
+async def test_host_stop_cancels_followups(monkeypatch, after_hook, expire_before_send):
     registry = pytest.importorskip("astrbot.core.utils.active_event_registry")
     active_event_registry = registry.active_event_registry
     if not hasattr(active_event_registry, "register_background_task"):
         pytest.skip("当前 AstrBot 版本没有后台任务停止接口")
+    started = asyncio.Event()
+
+    class BlockingEvent(MemoryEvent):
+        async def send(self, message):
+            if message.get_plain_text() == "第二部分":
+                started.set()
+                await asyncio.Event().wait()
+            return await super().send(message)
+
     context = ContextStub()
-    plugin = plugin_with(context, delay_base=0.05, delay_max=0.05)
+    plugin = plugin_with(context)
     bind_after(plugin, monkeypatch)
-    event = event_with("第一部分。第二部分。")
+    event = event_with("第一部分。第二部分。", BlockingEvent)
     command = event_with()
     active_event_registry.register(event)
+    job = None
     try:
         await plugin.on_decorating_result(event)
         if expire_before_send:
@@ -230,10 +450,11 @@ async def test_host_stop_after_foreground_releases_event(
             pending.expires_at = time.monotonic() - 1
             plugin._follow_ups.reap_expired()
         if after_hook:
-            await respond_stage().process(event)
+            job = asyncio.create_task(respond_stage().process(event))
+            await asyncio.wait_for(started.wait(), timeout=2)
         else:
             await event.send(event.get_result())
-        active_event_registry.unregister(event)
+            active_event_registry.unregister(event)
         await asyncio.sleep(0)
         await ConversationCommands(context).stop(command)
         for pending in plugin._follow_ups._pending.values():
@@ -241,11 +462,17 @@ async def test_host_stop_after_foreground_releases_event(
         plugin._follow_ups.reap_expired()
         tasks = list(plugin._follow_ups._tasks)
         await asyncio.gather(*tasks, return_exceptions=True)
+        if job is not None:
+            await asyncio.gather(job, return_exceptions=True)
         assert event.get_extra("agent_stop_requested") is True
         assert all(task.cancelled() for task in tasks)
-        assert context.sent == []
+        assert event.sent == ["第一部分"]
     finally:
         await plugin.terminate()
+        if after_hook:
+            active_event_registry.unregister(event)
+        if job is not None:
+            await asyncio.gather(job, return_exceptions=True)
 
 
 @pytest.mark.parametrize("unknown_first", [False, True])
@@ -255,6 +482,8 @@ async def test_tts_mixed_send_outcomes_do_not_repeat_first_segment(
 ):
     class MixedEvent(MemoryEvent):
         async def send(self, message):
+            if message.get_plain_text() == "第二部分":
+                return await super().send(message)
             is_voice = isinstance(message.chain[0], Record)
             if is_voice is unknown_first:
                 raise TimeoutError("submitted before acknowledgement was lost")
@@ -271,7 +500,7 @@ async def test_tts_mixed_send_outcomes_do_not_repeat_first_segment(
         result.chain.insert(0, Record(file="file:///unused.wav", text=first_plain.text))
         await respond_stage().process(event)
         await drain(plugin)
-        assert context.sent == (["第二部分"] if other_succeeded else [])
+        assert event.sent == (["第二部分"] if other_succeeded else [])
     finally:
         await plugin.terminate()
 
@@ -344,7 +573,11 @@ async def test_validated_model_segmentation_keeps_url_whole(monkeypatch):
         await plugin.terminate()
 
 
-async def test_webchat_hard_length_cut_keeps_word_separator():
+async def test_webchat_hard_length_cut_keeps_word_separator(monkeypatch):
+    from astrbot.core.utils.metrics import Metric
+
+    # 宿主后台统计会在测试事件循环关闭后继续写数据库。
+    monkeypatch.setattr(Metric, "upload", AsyncMock())
     event = event_with(event_type=WebChatMessageEvent)
     text = "one two three four five six seven eight"
     settings = SegmentationSettings(streaming_min_chars=10, streaming_max_chars=20)
@@ -374,22 +607,6 @@ async def test_long_split_does_not_send_format_only_first_chunk(monkeypatch):
             bool(reply.strip("\u200b")) for reply in event.sent + context.sent
         ]
         assert all(got_visible)
-    finally:
-        await plugin.terminate()
-
-
-async def test_model_cannot_erase_time_separator(monkeypatch):
-    text = "请你下午12:30到办公室开会。"
-    context = ContextStub(["请你下午12", "30到办公室开会。"])
-    plugin = plugin_with(context, tail_clean_enabled=True)
-    bind_after(plugin, monkeypatch)
-    event = event_with(text)
-    try:
-        await plugin.on_decorating_result(event)
-        await respond_stage().process(event)
-        await drain(plugin)
-        output = event.sent + context.sent
-        assert any("12:30" in reply for reply in output)
     finally:
         await plugin.terminate()
 

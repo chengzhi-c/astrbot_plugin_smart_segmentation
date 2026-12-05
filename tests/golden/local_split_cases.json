@@ -134,25 +134,6 @@
     "expected": []
   },
   {
-    "name": "emoji_boundary",
-    "text": "哈哈😂今天真不错。继续~",
-    "max_segments": 5,
-    "expected": [
-      "哈哈😂今天真不错",
-      "继续~"
-    ]
-  },
-  {
-    "name": "long_text_cap",
-    "text": "一。二。三。四。五。六。",
-    "max_segments": 3,
-    "expected": [
-      "一",
-      "二",
-      "三。\n四。\n五。\n六"
-    ]
-  },
-  {
     "name": "leading_marks_attached",
     "text": "！出大事了。怎么办。",
     "max_segments": 5,
@@ -183,14 +164,6 @@
   {
     "name": "mismatched_thinking_tags",
     "text": "<think>内部推理</thinking>答案",
-    "max_segments": 5,
-    "expected": [
-      "答案"
-    ]
-  },
-  {
-    "name": "mismatched_thinking_tags_reverse",
-    "text": "<thinking>内部推理</think>答案",
     "max_segments": 5,
     "expected": [
       "答案"

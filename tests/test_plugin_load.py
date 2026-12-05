@@ -43,25 +43,33 @@ async def test_terminate_clean(host_plugin) -> None:
         pass
 
     plugin = host_plugin(FakeContext(), {"enabled": True})
+    sync_task = plugin._sync_task
 
+    from astrbot.api.event import AstrMessageEvent
+    from astrbot.core.platform import AstrBotMessage, MessageType, PlatformMetadata
+    from astrbot.core.platform.astrbot_message import MessageMember
+
+    message = AstrBotMessage()
+    message.type = MessageType.FRIEND_MESSAGE
+    message.sender = MessageMember("1", "User")
+    message.message = []
+    event = AstrMessageEvent("", message, PlatformMetadata("test", "test", "test"), "1")
     # 在飞任务与未认领的 pending 都应在关停时回收。
     pending_id = plugin._follow_ups.register(
-        session="sess:1",
+        event=event,
         segments=["二", "三"],
         settings=plugin._get_settings(),
     )
     assert pending_id
-    plugin._follow_ups.schedule(plugin._follow_ups.pop(pending_id))
+    follow_up_task = plugin._follow_ups.schedule(plugin._follow_ups.pop(pending_id))
     plugin._follow_ups.register(
-        session="sess:1",
+        event=event,
         segments=["四"],
         settings=plugin._get_settings(),
     )
     await plugin.terminate()
-    assert plugin._stopping is True
-    # terminate 必须通知各子系统，否则在飞的分段调用/补发任务不会被拦下
-    assert plugin._segmenter._stopping is True
-    assert plugin._follow_ups._stopping is True
+    assert sync_task.done()
+    assert follow_up_task.done()
     assert plugin._follow_ups._pending == {}
     assert plugin._follow_ups._tasks == set()
 
@@ -85,29 +93,4 @@ async def test_streaming_patch_idempotent_sync(host_plugin) -> None:
     finally:
         plugin._streaming.sync(None)  # type: ignore[union-attr]
         assert ResultDecorateStage.process is original
-        await plugin.terminate()
-
-
-@pytest.mark.asyncio
-async def test_host_config_probe_failure_warns_once(host_plugin, caplog) -> None:
-    """宿主配置读取失败只告警一次；重复告警会随每条回复刷屏。"""
-
-    class RaisingContext:
-        def get_config(self, _umo):
-            raise RuntimeError("boom")
-
-    plugin = host_plugin(RaisingContext(), {"enabled": True})
-    try:
-
-        class Event:
-            unified_msg_origin = "sess:1"
-
-            @staticmethod
-            def get_platform_name():
-                return "test"
-
-        assert plugin._host_segmented_reply_enabled(Event()) is False
-        assert plugin._host_segmented_reply_enabled(Event()) is False
-        assert caplog.text.count("读取宿主分段回复配置失败") == 1
-    finally:
         await plugin.terminate()

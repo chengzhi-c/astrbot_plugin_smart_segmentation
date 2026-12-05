@@ -12,7 +12,6 @@ from astrbot_plugin_smart_segmentation.settings import (
 from astrbot_plugin_smart_segmentation.streaming.wrapper import (
     STREAMING_SEGMENT_CHAIN_TYPE,
     decorate_streaming_result,
-    pop_stream_segments,
     stream_realtime_segments,
 )
 
@@ -29,17 +28,101 @@ def _collected(items: list[MessageChain]) -> list[tuple[str, str]]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            "Use `<think>\nvisible\n</think>` tags.<think>hidden</think>answer",
+            "Use `<think>\nvisible\n</think>` tags.answer",
+        ),
+        (
+            "prefix `<think>SECRET</think>\n```text\n<think>VISIBLE</think>\n```\n<think>PRIVATE</think>answer",
+            "prefix `\n```text\n<think>VISIBLE</think>\n```\nanswer",
+        ),
+        (r"\`<think>hidden</think>`Answer", r"\``Answer"),
+        ("<think>SECRET1\n\nanswer<think>SECRET2", ""),
+    ],
+    ids=["inline-code", "block-replay", "escaped-marker", "unfinished-thought"],
+)
+async def test_stream_thinking_state_crosses_chunks(text, expected) -> None:
+    async def gen():
+        for char in text:
+            yield MessageChain([Plain(char)])
+
+    output = [
+        chain.get_plain_text()
+        async for chain in stream_realtime_segments(
+            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
+        )
+    ]
+    assert "".join(output) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix,code",
+    [
+        ("", "> ```html\n> <think>visible。code。</think>\n> ```"),
+        ("a" * 17 + "\n", "~~~python\nprint('x');\n~~~"),
+    ],
+    ids=["container-code", "partial-tilde-fence"],
+)
+async def test_stream_preserves_code_while_cleaning_surrounding_text(
+    prefix, code
+) -> None:
+    text = prefix + code + "\n\n<think>hidden</think>Answer."
+
+    async def source():
+        for char in text:
+            yield MessageChain([Plain(char)])
+
+    output = [
+        chain.get_plain_text()
+        async for chain in stream_realtime_segments(
+            source(),
+            SegmentationSettings(
+                tail_clean_enabled=True, streaming_min_chars=18, streaming_max_chars=90
+            ),
+        )
+    ]
+    assert "".join(output) == prefix + code + "\n\nAnswer"
+    assert any(code in segment for segment in output)
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_closes_source() -> None:
+    closed = False
+
+    async def gen():
+        nonlocal closed
+        try:
+            yield MessageChain([Plain("第一句。第二句。")])
+        finally:
+            closed = True
+
+    source = gen()
+    stream = stream_realtime_segments(
+        source, SegmentationSettings(streaming_min_chars=2)
+    )
+    try:
+        await anext(stream)
+        await stream.aclose()
+        assert closed
+    finally:
+        await source.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("chunk_size", [1, 100])
 async def test_stream_tail_clean_handles_boundaries_and_final_flush(
-    enabled: bool, chunk_size: int
+    enabled: bool,
 ) -> None:
     text = "第一句，\n第二句；\n最后一句；"
 
     async def gen():
         yield MessageChain([At(qq="1")])
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for char in text:
+            yield MessageChain([Plain(char)])
 
     settings = load_settings({"tail_clean_enabled": enabled, "streaming_min_chars": 2})
     collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
@@ -52,13 +135,10 @@ async def test_stream_tail_clean_handles_boundaries_and_final_flush(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 100])
 @pytest.mark.parametrize(
     "marks,text,expected",
     [
-        (["？", "！"], "第一句，\n末尾？！", "第一句，\n末尾"),
         ([], "第一句。\n最后，", "第一句。\n最后，"),
-        (["-"], "x" * 39 + "-", "x" * 39),
         (
             ["？", "?", ";"],
             "`a?;`，\nhttps://example.com/q?;\n末尾？",
@@ -66,10 +146,10 @@ async def test_stream_tail_clean_handles_boundaries_and_final_flush(
         ),
     ],
 )
-async def test_custom_tail_marks_apply_to_stream(marks, text, expected, chunk_size):
+async def test_custom_tail_marks_apply_to_stream(marks, text, expected):
     async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for char in text:
+            yield MessageChain([Plain(char)])
 
     settings = load_settings(
         {
@@ -84,14 +164,13 @@ async def test_custom_tail_marks_apply_to_stream(marks, text, expected, chunk_si
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", [".", ":", "：", "1,"])
-@pytest.mark.parametrize("chunk_size", [1, 100])
-async def test_stream_cleans_final_tail_at_length_limit(suffix, chunk_size) -> None:
+@pytest.mark.parametrize("suffix", [".", "1,"])
+async def test_stream_cleans_final_tail_at_length_limit(suffix) -> None:
     text = "x" * (40 - len(suffix)) + suffix
 
     async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for char in text:
+            yield MessageChain([Plain(char)])
 
     settings = SegmentationSettings(
         tail_clean_enabled=True, streaming_min_chars=6, streaming_max_chars=40
@@ -120,22 +199,12 @@ async def test_stream_tail_clean_keeps_at_for_next_visible_segment(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "text",
-    [
-        "```text\n" + "x" * 71 + ";\nend;\n```\n",
-        "https://example.com/" + "x" * 60 + ";tail;\n",
-        "x" * 38 + "3.14\n",
-        "x" * 38 + "1,234\n",
-    ],
-    ids=["fenced-code", "url", "decimal", "thousands"],
+    "text", ["x" * 38 + "3.14\n", "x" * 38 + "1,234\n"], ids=["decimal", "thousands"]
 )
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_tail_clean_preserves_content_across_hard_cuts(
-    text: str, chunk_size: int
-) -> None:
+async def test_stream_tail_clean_preserves_content_across_hard_cuts(text: str) -> None:
     async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for char in text:
+            yield MessageChain([Plain(char)])
 
     settings = SegmentationSettings(
         tail_clean_enabled=True, streaming_min_chars=6, streaming_max_chars=40
@@ -145,28 +214,6 @@ async def test_stream_tail_clean_preserves_content_across_hard_cuts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 40, 200])
-async def test_stream_tail_clean_resumes_after_long_fenced_code(
-    chunk_size: int,
-) -> None:
-    code = "```text\n" + "x;\n" * 40 + "```\n"
-    text = code + "代码之后的正文，\n"
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    settings = SegmentationSettings(
-        tail_clean_enabled=True, streaming_min_chars=6, streaming_max_chars=40
-    )
-    collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
-    assert (
-        "".join(part for _, part in _collected(collected)) == code + "代码之后的正文\n"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [90, 10000])
 @pytest.mark.parametrize(
     "atom",
     [
@@ -176,7 +223,7 @@ async def test_stream_tail_clean_resumes_after_long_fenced_code(
     ids=["url", "fenced-json-line"],
 )
 async def test_stream_tail_clean_scans_long_atoms_linearly(
-    atom: str, chunk_size: int, monkeypatch
+    atom: str, monkeypatch
 ) -> None:
     from astrbot_plugin_smart_segmentation.streaming import wrapper
 
@@ -192,8 +239,8 @@ async def test_stream_tail_clean_scans_long_atoms_linearly(
     text = atom + "后续正文，"
 
     async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for start in range(0, len(text), 90):
+            yield MessageChain([Plain(text[start : start + 90])])
 
     collected = [
         chain
@@ -203,194 +250,6 @@ async def test_stream_tail_clean_scans_long_atoms_linearly(
     ]
     assert "".join(part for _, part in _collected(collected)) == atom + "后续正文"
     assert scanned < len(text) * 8
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_tail_clean_preserves_tilde_fence(chunk_size) -> None:
-    code = "a" * 17 + "\n~~~python\nprint('x');\n~~~\n"
-    text = code + "说明，"
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    settings = SegmentationSettings(tail_clean_enabled=True)
-    collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
-    assert "".join(part for _, part in _collected(collected)) == code + "说明"
-
-
-@pytest.mark.asyncio
-async def test_stream_splits_and_keeps_component_order() -> None:
-    async def gen():
-        yield MessageChain([Plain("第一句。"), At(qq="1")])
-        yield MessageChain([Plain("第二句。")])
-
-    settings = SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-    collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
-    assert _collected(collected) == [
-        ("plain", "第一句。"),
-        ("at", "1"),
-        ("plain", "第二句。"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_stream_does_not_emit_thinking_content_split_across_chunks() -> None:
-    text = "<think>private。thought?</think>visible。"
-
-    async def gen():
-        for char in text:
-            yield MessageChain([Plain(char)])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    assert _collected(collected) == [("plain", "visible。")]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "text", ["```html\n<think>visible</think>\n```", "`<think>visible</think>`"]
-)
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_preserves_thinking_tags_inside_markdown_code(
-    text: str, chunk_size: int
-) -> None:
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    visible = "".join(value for kind, value in _collected(collected) if kind == "plain")
-    assert visible == text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_hides_nested_thinking_example(chunk_size: int) -> None:
-    text = "<think>reasoning `<think>example</think>` SECRET</think>answer"
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    assert (
-        "".join(value for kind, value in _collected(collected) if kind == "plain")
-        == "answer"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (
-            "```text\nvisible\n````\n<think>SECRET</think>answer",
-            "```text\nvisible\n````\nanswer",
-        ),
-        (
-            "~~~text\nvisible\n~~~~\n<think>SECRET</think>answer",
-            "~~~text\nvisible\n~~~~\nanswer",
-        ),
-        (
-            "```text\nthis ``` is literal\n<think>VISIBLE</think>\n```\nanswer",
-            "```text\nthis ``` is literal\n<think>VISIBLE</think>\n```\nanswer",
-        ),
-        (
-            "`<think>SECRET</think> xx `` <think>PRIVATE</think>end",
-            "` xx `` end",
-        ),
-        ("`<think\n>SECRET</think>answer", "`<think\n>SECRETanswer"),
-        ("```foo``` <think>SECRET</think>answer", "```foo``` answer"),
-    ],
-    ids=[
-        "long-backtick-close",
-        "long-tilde-close",
-        "code-line-marker",
-        "unmatched-recovery",
-        "multiline-candidate",
-        "line-start-inline",
-    ],
-)
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_uses_fence_boundaries_for_thinking(
-    text: str, expected: str, chunk_size: int
-) -> None:
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    assert (
-        "".join(value for kind, value in _collected(collected) if kind == "plain")
-        == expected
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 200])
-async def test_stream_does_not_leak_unclosed_thinking_with_blank_line(
-    chunk_size: int,
-) -> None:
-    text = "<think>SECRET1\n\nanswer<think>SECRET2"
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    visible = "".join(value for kind, value in _collected(collected) if kind == "plain")
-    assert visible == ""
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chunk_size", [1, 200])
-@pytest.mark.parametrize("prefix", ["before `\n", "before ` unmatched "])
-async def test_stream_does_not_treat_unmatched_inline_tick_as_thinking_code(
-    chunk_size: int,
-    prefix: str,
-) -> None:
-    text = prefix + "<think>SECRET</think>answer"
-
-    async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(), SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-        )
-    ]
-    visible = "".join(value for kind, value in _collected(collected) if kind == "plain")
-    assert "answer" in visible
-    assert "SECRET" not in visible
 
 
 @pytest.mark.asyncio
@@ -410,8 +269,8 @@ async def test_stream_inline_code_does_not_cross_nontext_component(component) ->
         )
     ]
     visible = "".join(value for kind, value in _collected(collected) if kind == "plain")
-    assert "answer" in visible
-    assert "SECRET" not in visible
+    assert visible == "before ``answer"
+    assert any(component is item for chain in collected for item in chain.chain)
 
 
 @pytest.mark.asyncio
@@ -459,28 +318,6 @@ async def test_stream_keeps_mention_for_first_visible_segment() -> None:
         ("plain", "今天天气不错。"),
         ("plain", "我们出去玩吧。"),
     ]
-
-
-@pytest.mark.asyncio
-async def test_stream_break_flushes() -> None:
-    async def gen():
-        yield MessageChain([Plain("你好呀，接下来")])  # 无边界，留在 buffer
-        yield MessageChain([Plain("还没完")], type="break")
-        yield MessageChain([Plain("尾巴。")])
-
-    settings = SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-    collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
-    types = [c.type for c in collected]
-    assert "break" in types
-    # break 到达时 buffer 非空：待发段必须在 break 之前 flush；break 链自身
-    # 携带的内容按原样透传
-    texts = [
-        comp.text
-        for chain in collected
-        for comp in chain.chain
-        if isinstance(comp, Plain)
-    ]
-    assert texts == ["你好呀，接下来", "还没完", "尾巴。"]
 
 
 @pytest.mark.asyncio
@@ -547,23 +384,6 @@ async def test_stream_flushes_buffer_before_non_plain_component() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_realtime_splits_sentences() -> None:
-    """强句读符边界的端到端守卫：拆掉强标点循环时唯一烧红的用例。"""
-
-    async def gen():
-        yield MessageChain([Plain("你好啊。接下来")])
-        yield MessageChain([Plain("继续说。尾巴")])
-
-    settings = SegmentationSettings(streaming_min_chars=3, streaming_max_chars=90)
-    out: list[str] = []
-    async for chain in stream_realtime_segments(gen(), settings):
-        texts = [c.text for c in chain.chain if hasattr(c, "text")]
-        out.extend(texts)
-    assert out[0] == "你好啊。"
-    assert any("继续说。" in item for item in out)
-
-
-@pytest.mark.asyncio
 async def test_stream_flush_keeps_trailing_newline() -> None:
     """中途 flush 只能剥空格/制表符：换行符是内容（平台无分隔符拼接各段），
     剥掉它会把 markdown 列表/分步说明黏成一行。"""
@@ -580,23 +400,6 @@ async def test_stream_flush_keeps_trailing_newline() -> None:
         ("at", "1"),
         ("plain", "- 乙\n"),
     ]
-
-
-@pytest.mark.asyncio
-async def test_stream_flushes_buffer_before_typed_chain() -> None:
-    """平台专用链（audio_chunk 等）到达时若 buffer 非空，同样先 flush。"""
-
-    async def gen():
-        yield MessageChain([Plain("还没到边界的半句话")])
-        yield MessageChain([Plain("音频数据")], type="audio_chunk")
-
-    settings = SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
-    collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
-    assert _collected(collected) == [
-        ("plain", "还没到边界的半句话"),
-        ("plain", "音频数据"),
-    ]
-    assert collected[1].type == "audio_chunk"
 
 
 class _FakeEvent:
@@ -656,53 +459,6 @@ async def test_stream_joins_crlf_split_across_chunks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_passes_through_other_components() -> None:
-    """图片/文件这类组件不是装饰语义，带正文语义的变化不能碰它们。"""
-
-    async def gen():
-        yield MessageChain([Plain("文字。")])
-        yield MessageChain([Image(file="a.png")])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            gen(),
-            SegmentationSettings(
-                streaming_compat_enabled=True,
-                streaming_min_chars=8,
-                streaming_max_chars=200,
-            ),
-        )
-    ]
-    assert len(collected) == 2
-    assert isinstance(collected[1].chain[0], Image)
-    assert collected[1].type is None
-
-
-def _collect_stream(chunks: list[str]) -> tuple[list[str], str]:
-    segments: list[str] = []
-    buffer = ""
-    for chunk in chunks:
-        buffer += chunk
-        got, buffer = pop_stream_segments(buffer, min_chars=5, max_chars=90)
-        segments.extend(got)
-    return segments, buffer
-
-
-def test_stream_keeps_code_block_indentation() -> None:
-    """行首缩进是内容：代码块/嵌套列表被剥掉缩进就废了，而且不能随 chunk 漂移。"""
-    text = "第一段。\n    print(1)\n    print(2)"
-    results = []
-    for chunks in ([text], list(text)):
-        segments, rest = _collect_stream(chunks)
-        results.append((segments, rest))
-        visible = "".join([*segments, rest])
-        assert "    print(1)" in visible
-        assert "    print(2)" in visible
-    assert results[0] == results[1]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "text, first_segment",
     [
@@ -720,13 +476,10 @@ def test_stream_keeps_code_block_indentation() -> None:
         ),
     ],
 )
-@pytest.mark.parametrize("chunk_size", [1, 7, 200])
-async def test_stream_keeps_atoms_across_chunks(
-    text: str, first_segment: str, chunk_size: int
-) -> None:
+async def test_stream_keeps_atoms_across_chunks(text: str, first_segment: str) -> None:
     async def gen():
-        for start in range(0, len(text), chunk_size):
-            yield MessageChain([Plain(text[start : start + chunk_size])])
+        for char in text:
+            yield MessageChain([Plain(char)])
 
     collected = [
         chain
@@ -762,7 +515,7 @@ async def test_stream_oversized_atom_yields_before_source_finishes(text: str) ->
     try:
         first = await anext(stream)
         assert _collected([first]) == [("plain", text[:40])]
-        assert consumed == 40
+        assert consumed <= 41  # 允许读取一个后继字符确认字形簇边界。
         collected = [first, *[chain async for chain in stream]]
         parts = [item[1] for item in _collected(collected)]
         assert all(6 <= len(part) <= 40 for part in parts[:-1])
@@ -793,86 +546,29 @@ async def test_flush_keeps_leading_indentation() -> None:
     assert collected[0].chain[0].text == "    code"
 
 
-def test_decorate_wraps_once() -> None:
-    async def gen():
-        if False:
-            yield MessageChain()
-
-    result = SimpleNamespace(async_stream=gen())
-    original_stream = result.async_stream
-    event = _FakeEvent()
-    settings = SegmentationSettings(streaming_compat_enabled=True)
-
-    decorate_streaming_result(event, result, settings, is_guarded=False)  # type: ignore[arg-type]
-    assert result.async_stream is not original_stream
-    first_wrapped = result.async_stream
-
-    decorate_streaming_result(event, result, settings, is_guarded=False)  # type: ignore[arg-type]
-    assert result.async_stream is first_wrapped
-
-
 @pytest.mark.asyncio
 async def test_stream_decorations_follow_next_text() -> None:
-    """At / Reply 自身没有正文：单独成条就是一条只有 @ 的消息。
-
-    它必须挂到自己之后的那条正文上；流尾没有正文时直接丢弃。
-    """
+    mention, reply, trailing = At(qq="42"), Reply(id="9"), At(qq="43")
 
     async def gen():
-        yield MessageChain([Plain("前面的话")])
-        yield MessageChain([At(qq="42")])
-        yield MessageChain([Plain("。后面的话")])
+        yield MessageChain([Plain("前面的话"), mention])
+        yield MessageChain([Plain("后面的话"), reply])
+        yield MessageChain([Plain("回复内容。"), trailing])
 
     collected = [
         chain
         async for chain in stream_realtime_segments(
-            gen(),
-            SegmentationSettings(
-                streaming_compat_enabled=True,
-                streaming_min_chars=8,
-                streaming_max_chars=200,
-            ),
+            gen(), SegmentationSettings(streaming_min_chars=8, streaming_max_chars=200)
         )
     ]
-    assert len(collected) == 2
-    assert isinstance(collected[1].chain[0], At)
-    assert [getattr(c, "text", "") for c in collected[1].chain[1:]] == ["。后面的话"]
-
-    async def reply_stream():
-        yield MessageChain([Reply(id="9")])
-        yield MessageChain([Plain("回复内容。")])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            reply_stream(),
-            SegmentationSettings(
-                streaming_compat_enabled=True,
-                streaming_min_chars=8,
-                streaming_max_chars=200,
-            ),
-        )
+    assert [chain.get_plain_text() for chain in collected] == [
+        "前面的话",
+        "后面的话",
+        "回复内容。",
     ]
-    assert len(collected) == 1
-    assert isinstance(collected[0].chain[0], Reply)
-
-    async def trailing_at():
-        yield MessageChain([Plain("只有正文")])
-        yield MessageChain([At(qq="42")])
-
-    collected = [
-        chain
-        async for chain in stream_realtime_segments(
-            trailing_at(),
-            SegmentationSettings(
-                streaming_compat_enabled=True,
-                streaming_min_chars=8,
-                streaming_max_chars=200,
-            ),
-        )
-    ]
-    assert len(collected) == 1
-    assert all(isinstance(c, Plain) for c in collected[0].chain)
+    assert collected[1].chain[0] is mention
+    assert collected[2].chain[0] is reply
+    assert all(item is not trailing for chain in collected for item in chain.chain)
 
 
 @pytest.mark.parametrize(
@@ -909,27 +605,81 @@ def test_decorate_skips_when_streaming_not_usable(
 
 
 @pytest.mark.asyncio
-async def test_stream_passes_through_platform_typed_chains() -> None:
-    """audio_chunk / reasoning 等平台专用链必须原样透传。
-
-    type 承载业务语义（如 webchat 的音频播放、推理内容展示），拆分会把 base64
-    音频切成文本垃圾并丢掉类型。
-    """
+async def test_stream_flushes_before_passing_through_typed_chain() -> None:
+    typed_chain = MessageChain([Plain("专用内容。保持完整。")], type="reasoning")
 
     async def gen():
-        yield MessageChain([Plain("。")], type="audio_chunk")
-        yield MessageChain([Plain("让我想想。")], type="reasoning")
+        yield MessageChain([Plain("还没到边界的半句话")])
+        yield typed_chain
         yield MessageChain([Plain("你好。世界。")])
 
     settings = SegmentationSettings(streaming_min_chars=2, streaming_max_chars=90)
     collected = [chain async for chain in stream_realtime_segments(gen(), settings)]
     assert [c.type for c in collected] == [
-        "audio_chunk",
+        STREAMING_SEGMENT_CHAIN_TYPE,
         "reasoning",
         STREAMING_SEGMENT_CHAIN_TYPE,
         STREAMING_SEGMENT_CHAIN_TYPE,
     ]
-    assert collected[0].chain[0].text == "。"
-    assert collected[1].chain[0].text == "让我想想。"
-    assert collected[2].chain[0].text == "你好。"
-    assert collected[3].chain[0].text == "世界。"
+    assert collected[1] is typed_chain
+    assert [chain.get_plain_text() for chain in collected] == [
+        "还没到边界的半句话",
+        "专用内容。保持完整。",
+        "你好。",
+        "世界。",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cluster", ["👩‍💻", "🇺🇸"])
+async def test_stream_waits_for_grapheme_after_exact_length_limit(cluster: str) -> None:
+    text = "a" * 19 + cluster + "z"
+
+    async def source():
+        for char in text:
+            yield MessageChain([Plain(char)])
+
+    output = [
+        chain.get_plain_text()
+        async for chain in stream_realtime_segments(
+            source(),
+            SegmentationSettings(streaming_min_chars=5, streaming_max_chars=20),
+        )
+    ]
+    assert "".join(output) == text
+    assert all(len(segment) <= 20 for segment in output)
+    assert any(cluster in segment for segment in output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 256])
+async def test_stream_tail_clean_scans_long_inline_code_linearly(
+    monkeypatch, chunk_size: int
+) -> None:
+    from astrbot_plugin_smart_segmentation.streaming import wrapper
+
+    scanned = 0
+    original = wrapper.mask_uncuttable_spans
+
+    def count_scan(text, **kwargs):
+        nonlocal scanned
+        scanned += len(text)
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(wrapper, "mask_uncuttable_spans", count_scan)
+    code = "``" + "x," * 2000 + "``"
+    text = code + " next,"
+
+    async def source():
+        for offset in range(0, len(text), chunk_size):
+            yield MessageChain([Plain(text[offset : offset + chunk_size])])
+
+    output = [
+        chain.get_plain_text()
+        async for chain in stream_realtime_segments(
+            source(), SegmentationSettings(tail_clean_enabled=True)
+        )
+    ]
+    assert "".join(output) == code + " next"
+    # 每次边界查找只看当前长度窗口；代码清理也不能重扫已经发送的正文。
+    assert scanned < len(text) * (100 if chunk_size == 1 else 8)

@@ -92,7 +92,7 @@
   "head_clean_enabled": {
     "type": "bool",
     "description": "清理分段开头符号",
-    "hint": "按下方符号列表清理普通分段的开头，独立于末尾清理。",
+    "hint": "按下方符号列表清理普通回复的开头，包括未拆开的短回复，独立于末尾清理。",
     "default": false
   },
   "head_clean_marks": {
@@ -104,7 +104,7 @@
   "tail_clean_enabled": {
     "type": "bool",
     "description": "清理分段末尾符号",
-    "hint": "按下方符号列表清理普通分段和流式分段的末尾。",
+    "hint": "按下方符号列表清理普通回复和流式分段的末尾，包括未拆开的短回复。",
     "default": false
   },
   "tail_clean_marks": {

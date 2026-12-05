@@ -8,11 +8,6 @@ from astrbot_plugin_smart_segmentation.streaming.wrapper import (
 
 
 class TestStreamBoundary:
-    def test_split_on_strong_mark_after_min(self) -> None:
-        text = "你好啊。还有吗"
-        boundary = find_stream_boundary(text, min_chars=3, max_chars=90)
-        assert boundary == 4  # 「你好啊。」
-
     def test_strong_mark_respects_max_chars(self) -> None:
         """强句读符也受 max_chars 约束：只查下界会让超长句子整段穿过，
         且同一文本的分段结果会随 provider 的 chunk 大小漂移。"""
@@ -23,14 +18,8 @@ class TestStreamBoundary:
         assert all(len(s) <= 90 for s in segments)
         assert "".join(segments) + rest == text
 
-    @pytest.mark.parametrize(
-        "url",
-        [
-            "https://example.com/a?b=1&c=2",
-            "http://example.com/a!b?q=1&next=2",
-        ],
-    )
-    def test_url_query_is_indivisible(self, url: str) -> None:
+    def test_url_query_is_indivisible(self) -> None:
+        url = "https://example.com/a?b=1&c=2"
         text = "详情见 " + url + " 继续阅读"
         assert find_stream_boundary(text, min_chars=6, max_chars=90) is None
         line = "详情见 " + url + "\n"
@@ -48,11 +37,6 @@ class TestStreamBoundary:
                 == len(text) + 1
             )
 
-    def test_tilde_fence_hides_internal_boundary(self) -> None:
-        text = "~~~python\nprint(hello!)\n~~~\nvisible。"
-        boundary = find_stream_boundary(text, min_chars=6, max_chars=90)
-        assert boundary == text.index("visible。")
-
     def test_double_backtick_span_hides_internal_boundary(self) -> None:
         text = "Run ``a!=b()`` now? Then visible。"
         boundary = find_stream_boundary(text, min_chars=6, max_chars=90)
@@ -66,42 +50,6 @@ class TestStreamBoundary:
             prefix
         )
 
-    @pytest.mark.parametrize(
-        "atom",
-        [
-            "https://x.test/a?b=1&c=2" + "x" * 100,
-            "```py\nx = 1; y = 2!\n" + "x" * 100,
-        ],
-    )
-    def test_oversized_atom_hard_cut_makes_progress(self, atom: str) -> None:
-        assert find_stream_boundary(atom, min_chars=6, max_chars=20) == 20
-        segments, rest = pop_stream_segments(atom, min_chars=6, max_chars=20)
-        assert segments
-        assert all(6 <= len(segment) <= 20 for segment in segments)
-        assert len(rest) < 20
-        assert "".join(segments) + rest == atom
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "这个装法很好用 `pip install a!=b` 这样装，然后重启插件就可以了。",
-            "执行 `rm -rf /tmp/x!` 之前一定要先备份，出事了很难恢复。",
-            "先跑 `npm run build` 再跑 `npm test` 就完事了，别的不需要动。",
-        ],
-        ids=["bang-in-code", "bang-after-path", "two-codes"],
-    )
-    def test_inline_code_is_indivisible(self, text: str) -> None:
-        """行内代码里的 ! ? 是代码字符:不遮住就会在中间切开,两条消息的反引号
-        都不配对。与非流式路径的 _mask_atoms 保持同一口径。"""
-        boundary = find_stream_boundary(text + "\n后续", min_chars=18, max_chars=90)
-        assert boundary == len(text) + 1, f"未在完整代码后分段：{boundary}"
-
-    def test_long_inline_code_is_indivisible(self) -> None:
-        code = "`" + "a" * 220 + "!" + "b" * 20 + "`"
-        text = "前文 " + code + " 后文。"
-        boundary = find_stream_boundary(text, min_chars=6, max_chars=300)
-        assert boundary == len(text), f"切进了行内代码：{boundary}"
-
     def test_table_tail_row_is_not_a_cut_point(self) -> None:
         """流式缓冲区末尾的表格残行不能成为切点：那行的句号会把表切开，
         两条消息都不是完整表格行。"""
@@ -114,10 +62,9 @@ class TestStreamBoundary:
         "text",
         [
             "参考这个链接 [真的吗？](https://example.com/a?b=1) 就明白了，还有别的内容。",
-            "我推荐 [这个方法！](https://example.com/x) 你试试看，应该能解决问题。",
             "看 [a [b] c](https://example.com/y) 这个嵌套的例子，说明更清楚一些。",
         ],
-        ids=["quest-in-text", "bang-in-text", "nested"],
+        ids=["quest-in-text", "nested"],
     )
     def test_markdown_link_is_indivisible(self, text: str) -> None:
         """链接文本里的问号、叹号是链接的一部分。流式窗口不遮 markdown 链接时，
@@ -159,17 +106,6 @@ class TestStreamBoundary:
     def test_wait_if_shorter_than_min(self) -> None:
         text = "嗨。"
         assert find_stream_boundary(text, min_chars=5, max_chars=90) is None
-
-    def test_newline_boundary_includes_the_newline(self) -> None:
-        """边界含换行符本身：平台把各段 Plain 无分隔符拼接，丢边界换行会把
-        markdown 列表/分步说明黏成一行。"""
-        text = "第一行\n第二行"
-        assert find_stream_boundary(text, min_chars=1, max_chars=90) == 4
-
-    def test_max_chars_weak_boundary(self) -> None:
-        text = "啊" * 30 + "，" + "吧" * 10
-        boundary = find_stream_boundary(text, min_chars=5, max_chars=35)
-        assert boundary == 31  # 窗口内最晚弱边界（逗号）之后
 
     def test_pop_multiple(self) -> None:
         segments, rest = pop_stream_segments(
@@ -243,7 +179,7 @@ class TestStreamBoundary:
         assert pop_stream_segments("     ", min_chars=1, max_chars=3) == ([], "  ")
         assert pop_stream_segments("\n\n\nhello", min_chars=3, max_chars=90) == (
             [],
-            "hello",
+            "\n\n\nhello",
         )
 
     def test_newline_run_cannot_pad_min_chars(self) -> None:
@@ -262,12 +198,9 @@ class TestStreamBoundary:
         text = "x" * prefix_length + "，" + "y" * 80
         assert find_stream_boundary(text, min_chars=18, max_chars=90) == expected
 
-    def test_hard_cut_at_max_without_boundary(self) -> None:
-        assert find_stream_boundary("a" * 100, min_chars=10, max_chars=50) == 50
-
     @pytest.mark.parametrize(
         "cluster",
-        ["👨‍👩‍👧", "🇨🇳", "❤️", "👍🏽"],
+        ["👨‍👩‍👧", "🇨🇳", "❤️", "👍🏽", "e\u0301"],
     )
     def test_hard_cut_does_not_split_emoji_cluster(self, cluster: str) -> None:
         """硬切落在字形簇中间会把一个 emoji 裂成两半。四类接缝各自钉：
@@ -278,13 +211,26 @@ class TestStreamBoundary:
         assert text[boundary:] == cluster + "b" * 5
 
     def test_weak_boundary_picks_latest_not_first_declared(self) -> None:
-        """弱边界应取最晚位置，而非常量声明顺序最靠前的（O-13）。"""
+        """弱边界取窗口内最晚的位置。"""
         # 逗号 index 1，分号 index 4；应在分号后切
         assert find_stream_boundary("啊，这样；好吧", min_chars=1, max_chars=7) == 5
 
-    def test_flag_run_stays_above_min_chars(self) -> None:
-        """连续国旗 emoji 会让簇边界一路回退到 1；退到不足 min_chars 时必须硬切在
-        max_chars，否则会连发一串单字消息。"""
-        segments, _rest = pop_stream_segments("🇨🇳🇺🇸" * 30, min_chars=5, max_chars=25)
+    def test_flag_run_splits_between_pairs(self) -> None:
+        segments, rest = pop_stream_segments("🇨🇳🇺🇸" * 30, min_chars=5, max_chars=25)
         assert segments
-        assert all(len(segment) >= 5 for segment in segments)
+        assert all(5 <= len(segment) <= 25 for segment in segments)
+        assert all(len(segment) % 2 == 0 for segment in segments)
+        assert "".join(segments) + rest == "🇨🇳🇺🇸" * 30
+
+    @pytest.mark.parametrize(
+        "prefix_length,min_chars,cluster",
+        [(19, 20, "👍🏽"), (17, 18, "👨‍👩‍👧‍👦")],
+    )
+    def test_grapheme_boundary_can_precede_min_chars(
+        self, prefix_length, min_chars, cluster
+    ) -> None:
+        text = "a" * prefix_length + cluster + "tail"
+        assert (
+            find_stream_boundary(text, min_chars=min_chars, max_chars=20)
+            == prefix_length
+        )

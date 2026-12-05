@@ -14,9 +14,11 @@ from ..bounds import PLUGIN_NAME
 from ..errors import brief_exception
 from ..segmentation import (
     _FENCE_RE,
+    _INLINE_CODE_OPEN_TAIL_RE,
     _URL_RE,
     STRONG_BOUNDARY_MARKS,
     WEAK_BOUNDARY_MARKS,
+    _shift_boundary_off_grapheme,
     _ThinkingFilter,
     clean_segment_tail,
     has_visible_text,
@@ -29,37 +31,6 @@ STREAMING_SEGMENT_CHAIN_TYPE = "smart_segmentation_stream_segment"
 
 # At / Reply 自身没有正文：单独成条就是一条只有 @ 或只有引用、没有内容的消息。
 _DECORATION_COMPONENTS = (At, Reply)
-
-
-# 硬切是唯一可能落在 emoji 字形簇中间的边界（标点/换行边界的前一字符不可能是
-# 簇内连接符）。这些续字符都依附于前一个字符，边界落在它们前面会把一个 emoji
-# 切成两半；国旗则是成对区域指示符。
-_CLUSTER_CONTINUATION = frozenset("\u200d\ufe0f\u20e3")  # ZWJ / 变体选择符 / 组合键帽
-_SKIN_TONE_FIRST, _SKIN_TONE_LAST = "\U0001f3fb", "\U0001f3ff"
-
-
-def _is_regional_indicator(char: str) -> bool:
-    return "\U0001f1e6" <= char <= "\U0001f1ff"
-
-
-def _shift_boundary_off_grapheme(text: str, boundary: int) -> int:
-    """把边界回退到 emoji 字形簇起点之前，避免一个 emoji 被切成两半。
-
-    只回退到索引 1：boundary=0 会产出空段，让 pop_stream_segments 死循环。
-    """
-    while boundary > 1:
-        previous = text[boundary - 1]
-        following = text[boundary] if boundary < len(text) else ""
-        if (
-            following in _CLUSTER_CONTINUATION
-            or previous == "\u200d"
-            or _SKIN_TONE_FIRST <= following <= _SKIN_TONE_LAST
-            or (_is_regional_indicator(previous) and _is_regional_indicator(following))
-        ):
-            boundary -= 1
-        else:
-            break
-    return boundary
 
 
 def find_stream_boundary(
@@ -105,9 +76,9 @@ def find_stream_boundary(
         if run_end > max_chars:
             break
         # min_chars 按内容字符计：长换行 run 不能把原始长度垫过闸门，否则会
-        # 产出只有两三个内容字符的碎消息。纯空白段仍然放行。
+        # 产出只有两三个内容字符的碎消息。空白行留给后续正文，保留段间换行。
         line_head = text[:run_end].strip()
-        if not line_head or len(line_head) >= min_chars:
+        if len(line_head) >= min_chars:
             return run_end
         search_from = run_end
 
@@ -134,9 +105,8 @@ def find_stream_boundary(
         # shortcut: 单元本身超长或其前缀不足 min 时仍在 max 硬切；宁可降级渲染，
         # 也不为等待 URL 结束/闭围栏而无限缓冲，且边界始终为正，保证 pop 前进。
         shifted = _shift_boundary_off_grapheme(text, max_chars)
-        # 回退会一路退到 1（连续国旗 emoji 这种病态输入）：退到不足 min_chars 时
-        # 宁可硬切在 max_chars，也不要连发一串单字消息。
-        return shifted if shifted >= min_chars else max_chars
+        # 单个字形簇占满窗口时仍须推进，避免无限缓冲。
+        return shifted or max_chars
 
     return None
 
@@ -228,6 +198,13 @@ async def stream_realtime_segments(
         ):
             # 反引号和方括号可能与下一块组成代码或链接，不能一并压掉。
             tail_context = tail_context.split("://", 1)[0] + "://x"
+        elif "\n" not in tail_context and (
+            inline := _INLINE_CODE_OPEN_TAIL_RE.fullmatch(tail_context)
+        ):
+            ticks = inline.group("fence")
+            body = tail_context[len(ticks) :]
+            # 正文已发出；仅保留开标记及可能跨块到达的闭标记。
+            tail_context = ticks + "x" + body[len(body.rstrip("`")) :]
         # 下一块尚未到达时，数字后的逗号可能是千位分隔符。
         if not final and len(text) >= 2 and text[-2].isdigit() and text[-1] in ".,":
             return text
@@ -260,6 +237,13 @@ async def stream_realtime_segments(
             min_chars=settings.streaming_min_chars,
             max_chars=settings.streaming_max_chars,
         )
+        if (
+            segments
+            and not buffer
+            and len(segments[-1]) == settings.streaming_max_chars
+        ):
+            # 刚好到上限时，下一块仍可能接组合符、肤色或 ZWJ；等后继再确认切点。
+            buffer = segments.pop()
         if settings.tail_clean_enabled:
             # 块尾符号需要下一块或 EOF 才能区分数字延续与真正收尾。
             if (
@@ -334,6 +318,8 @@ async def stream_realtime_segments(
         if (flushed := flush()) is not None:
             yield flushed
         raise
+    finally:
+        await stream.aclose()
 
 
 def decorate_streaming_result(

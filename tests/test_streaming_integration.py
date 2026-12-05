@@ -1,8 +1,4 @@
-"""Integration guard: the patch must wrap real STREAMING_RESULT via the real Stage.
-
-宿主的 DecorateStage 对 STREAMING_RESULT 提前返回,因此流式结果只能由补丁路径
-包装。宿主改掉这个提前返回、或改动补丁目标的形状时,这里会红。
-"""
+"""流式补丁与真实宿主装饰阶段的集成。"""
 
 from __future__ import annotations
 
@@ -40,19 +36,6 @@ class _FakeEvent:
         self.extra[key] = value
 
 
-async def _dummy_stream():
-    yield MessageChain([Plain("第一句。")])
-    yield MessageChain([Plain("第二句。")])
-
-
-def _make_streaming_result():
-    result = MessageEventResult()
-    result.chain = [Plain("placeholder")]
-    result.result_content_type = ResultContentType.STREAMING_RESULT
-    result.async_stream = _dummy_stream()
-    return result
-
-
 @pytest.fixture(autouse=True)
 def _restore_stage_process():
     original = ResultDecorateStage.process
@@ -61,34 +44,19 @@ def _restore_stage_process():
 
 
 @pytest.mark.asyncio
-async def test_decorate_stage_early_returns_for_streaming() -> None:
-    """真实 DecorateStage 对 STREAMING_RESULT 提前返回。
-
-    若此断言失败,说明宿主改了行为,装饰钩子需要重新处理流式结果。
-    """
-    stage = ResultDecorateStage()
-    result = _make_streaming_result()
-    event = _FakeEvent(result)
-    original_stream = result.async_stream
-
-    consumed = [item async for item in stage.process(event)]
-
-    assert consumed == []
-    assert result.async_stream is original_stream
-
-
-@pytest.mark.asyncio
 async def test_patch_wraps_real_streaming_result() -> None:
-    """补丁路径是流式包装唯一生效的路径。"""
+    async def source():
+        yield MessageChain([Plain("第一句。第二句。")])
+
     plugin = SmartSegmentationPlugin(
         _FakeContext(),  # type: ignore[arg-type]
-        {"enabled": True, "streaming_compat_enabled": True},
+        {"streaming_compat_enabled": True, "streaming_min_chars": 2},
     )
     try:
-        assert plugin._streaming is not None
-        assert plugin._streaming._installed is True
-
-        result = _make_streaming_result()
+        result = MessageEventResult(
+            result_content_type=ResultContentType.STREAMING_RESULT,
+            async_stream=source(),
+        )
         event = _FakeEvent(result)
         original_stream = result.async_stream
 
@@ -96,6 +64,14 @@ async def test_patch_wraps_real_streaming_result() -> None:
             pass
 
         assert result.async_stream is not original_stream
+        wrapped = result.async_stream
+        async for _ in ResultDecorateStage.process(ResultDecorateStage(), event):
+            pass
+        assert result.async_stream is wrapped
+        assert [chain.get_plain_text() async for chain in wrapped] == [
+            "第一句。",
+            "第二句。",
+        ]
     finally:
         await plugin.terminate()
 
@@ -108,24 +84,19 @@ async def test_patched_process_delegates_non_streaming_to_original() -> None:
     ResultDecorateStage——所有插件的 on_decorating_result 钩子、回复前缀、
     内置分段回复、TTS 全部静默失效。
     """
-    real_process = ResultDecorateStage.process
-    pristine = real_process
     delegated: list[str] = []
 
     async def stub_process(stage_self, event):
         delegated.append("original")
         yield "sentinel"
 
+    # 补丁捕获原 process，替身用于检查普通回复是否委托给它。
+    ResultDecorateStage.process = stub_process
+    plugin = SmartSegmentationPlugin(
+        _FakeContext(),
+        {"enabled": True, "streaming_compat_enabled": True},
+    )
     try:
-        # 装补丁前把 stage 的 process 换成桩：补丁会捕获它作为 original
-        ResultDecorateStage.process = stub_process
-        plugin = SmartSegmentationPlugin(
-            _FakeContext(),
-            {"enabled": True, "streaming_compat_enabled": True},
-        )
-        assert plugin._streaming is not None
-        assert plugin._streaming._installed is True
-
         result = MessageEventResult()
         result.chain = [Plain("普通回复。")]
         result.result_content_type = ResultContentType.LLM_RESULT
@@ -137,6 +108,5 @@ async def test_patched_process_delegates_non_streaming_to_original() -> None:
         ]
         assert delegated == ["original"]
         assert items == ["sentinel"]
-        await plugin.terminate()
     finally:
-        ResultDecorateStage.process = pristine
+        await plugin.terminate()

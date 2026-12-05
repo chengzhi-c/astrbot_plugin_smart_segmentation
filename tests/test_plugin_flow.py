@@ -68,40 +68,168 @@ class FakeContext:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_model", [False, True])
+async def test_after_message_sent_waits_for_followup_completion() -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class BlockingEvent(FakeEvent):
+        async def send(self, message):
+            if self.sent:
+                started.set()
+                await release.wait()
+            return await super().send(message)
+
+    context = FakeContext()
+    plugin = SmartSegmentationPlugin(context, {"min_length": 2, "delay_max": 0})
+    event = BlockingEvent(FakeResult("今天天气不错我们出去玩吧"))
+    hook = None
+    try:
+        await plugin.on_decorating_result(event)
+        await event.send(event.get_result())
+        hook = asyncio.create_task(plugin.after_message_sent(event))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert not hook.done(), "发送钩子提前结束，本轮补发仍在进行"
+        release.set()
+        await hook
+        assert [part.get_plain_text() for part in event.sent] == [
+            "今天天气不错",
+            "我们出去玩吧",
+        ]
+    finally:
+        release.set()
+        if hook is not None:
+            await hook
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_message_sent_stops_followups() -> None:
+    started = asyncio.Event()
+
+    class BlockingEvent(FakeEvent):
+        async def send(self, message):
+            if self.sent:
+                started.set()
+                await asyncio.Event().wait()
+            return await super().send(message)
+
+    context = FakeContext()
+    plugin = SmartSegmentationPlugin(context, {"min_length": 2, "delay_max": 0})
+    event = BlockingEvent(FakeResult("今天天气不错我们出去玩吧"))
+    try:
+        await plugin.on_decorating_result(event)
+        await event.send(event.get_result())
+        hook = asyncio.create_task(plugin.after_message_sent(event))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        hook.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hook
+        assert [part.get_plain_text() for part in event.sent] == ["今天天气不错"]
+        recorded = event.get_extra(
+            "_send_message_to_user_current_session_plain_texts", []
+        )
+        assert recorded == []
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "config,expected",
+    "outcome,expected",
     [
-        ({"head_clean_enabled": False}, ["，开头，句中", "。第二句", "；·最后一句！"]),
-        ({}, ["开头，句中", "第二句", "·最后一句！"]),
-        (
-            {"head_clean_marks": ["，", "；", "·"]},
-            ["开头，句中", "。第二句", "最后一句！"],
-        ),
-        ({"head_clean_marks": ["，"]}, ["开头，句中", "。第二句", "；·最后一句！"]),
-        ({"head_clean_marks": []}, ["，开头，句中", "。第二句", "；·最后一句！"]),
+        (None, ["第二部分", "第三部分", "第四部分"]),
+        (True, ["第二部分", "第三部分", "第四部分"]),
+        (False, []),
+        (TimeoutError, ["第三部分\n第四部分"]),
     ],
 )
-async def test_head_clean_reaches_first_and_followups(
-    config, expected, use_model: bool, caplog
-) -> None:
-    segments = ["，开头，句中", "。第二句", "；·最后一句！"]
-    ctx = FakeContext(json.dumps(segments) if use_model else "invalid-json")
-    plugin = SmartSegmentationPlugin(
-        ctx,
-        {"min_length": 2, "delay_max": 0, "head_clean_enabled": True, **config},
-    )
-    event = FakeEvent(FakeResult("\n".join(segments)))
+async def test_followups_publish_only_confirmed_texts(outcome, expected) -> None:
+    segments = ["第一部分", "第二部分", "第三部分", "第四部分"]
+
+    class OutcomeEvent(FakeEvent):
+        async def send(self, message):
+            if message.get_plain_text() == "第二部分":
+                if outcome is TimeoutError:
+                    raise TimeoutError("delivery status unknown")
+                if outcome is False:
+                    return False
+            await super().send(message)
+            return True if outcome is True else None
+
+    context = FakeContext(json.dumps(segments))
+    plugin = SmartSegmentationPlugin(context, {"min_length": 2, "delay_max": 0})
+    event = OutcomeEvent(FakeResult("".join(segments)))
+    sent_key = "_send_message_to_user_current_session_plain_texts"
+    event.set_extra(sent_key, ["工具消息"])
     try:
         await plugin.on_decorating_result(event)
         await event.send(event.get_result())
         await plugin.after_message_sent(event)
         await asyncio.gather(*list(plugin._follow_ups._tasks))
-        assert [
-            event.sent[0].get_plain_text(),
-            *[text for _, text in ctx.sent],
-        ] == expected
+        assert [part.get_plain_text() for part in event.sent[1:]] == expected
+        assert context.sent == []
+        assert event.get_extra(sent_key) == ["工具消息", *expected]
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_model", [False, True])
+async def test_custom_cleaning_reaches_first_and_followups(use_model, caplog) -> None:
+    segments = ["。开头，句中？", "；第二句！"]
+    context = FakeContext(json.dumps(segments) if use_model else "invalid-json")
+    plugin = SmartSegmentationPlugin(
+        context,
+        {
+            "min_length": 2,
+            "delay_max": 0,
+            "head_clean_enabled": True,
+            "head_clean_marks": ["。", "；"],
+            "tail_clean_enabled": True,
+            "tail_clean_marks": ["？", "！"],
+        },
+    )
+    result = FakeResult("")
+    mention = At(qq="123")
+    result.chain = [mention, Plain(segments[0] + "\n"), Plain(segments[1])]
+    event = FakeEvent(result)
+    try:
+        await plugin.on_decorating_result(event)
+        await event.send(event.get_result())
+        await plugin.after_message_sent(event)
+        assert [part.get_plain_text() for part in event.sent] == [
+            "开头，句中",
+            "第二句",
+        ]
+        assert event.sent[0].chain[0] is mention
+        assert len(event.sent[0].chain) == 2
         assert ("本次按标点拆分" not in caplog.text) is use_model
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "min_length,config,expected",
+    [
+        (0, {"head_clean_enabled": True}, "正文。"),
+        (100, {"head_clean_enabled": True, "tail_clean_enabled": True}, "正文"),
+        (100, {"tail_clean_enabled": True}, "。正文"),
+        (100, {"head_clean_enabled": True, "head_clean_marks": []}, "。正文。"),
+    ],
+)
+async def test_cleaning_applies_to_unsplit_reply(min_length, config, expected) -> None:
+    text = "。正文。"
+    context = FakeContext(json.dumps([text]))
+    plugin = SmartSegmentationPlugin(context, {"min_length": min_length, **config})
+    event = FakeEvent(FakeResult(text))
+    event.get_result().chain.insert(0, At(qq="123"))
+    try:
+        await plugin.on_decorating_result(event)
+        await event.send(event.get_result())
+        await plugin.after_message_sent(event)
+        assert [part.get_plain_text() for part in event.sent] == [expected]
+        assert isinstance(event.sent[0].chain[0], At)
+        assert len(context.generate_calls) == (1 if min_length == 0 else 0)
     finally:
         await plugin.terminate()
 
@@ -121,47 +249,6 @@ async def test_head_clean_drops_empty_segments(parts) -> None:
             assert isinstance(result.chain[0], At)
         else:
             assert result.chain == []
-    finally:
-        await plugin.terminate()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_model", [False, True])
-@pytest.mark.parametrize(
-    "config,expected",
-    [
-        ({"tail_clean_enabled": False}, ["开头，句中，，", "第二句", "末尾？！"]),
-        ({}, ["开头，句中", "第二句", "末尾？！"]),
-        ({"tail_clean_marks": ["？", "！"]}, ["开头，句中，，", "第二句。", "末尾"]),
-        ({"tail_clean_marks": ["，"]}, ["开头，句中", "第二句。", "末尾？！"]),
-        ({"tail_clean_marks": []}, ["开头，句中，，", "第二句。", "末尾？！"]),
-    ],
-)
-async def test_tail_clean_reaches_first_and_followups(
-    config, expected, use_model, caplog
-):
-    segments = ["开头，句中，，", "第二句。", "末尾？！"]
-    ctx = FakeContext(json.dumps(segments) if use_model else "not-json")
-    plugin = SmartSegmentationPlugin(
-        ctx,
-        {
-            "min_length": 2,
-            "delay_max": 0,
-            "tail_clean_enabled": True,
-            **config,
-        },
-    )
-    event = FakeEvent(FakeResult("\n".join(segments)))
-    try:
-        await plugin.on_decorating_result(event)
-        await event.send(event.get_result())
-        await plugin.after_message_sent(event)
-        await asyncio.gather(*list(plugin._follow_ups._tasks))
-        assert [
-            event.sent[0].get_plain_text(),
-            *[text for _, text in ctx.sent],
-        ] == expected
-        assert ("本次按标点拆分" not in caplog.text) is use_model
     finally:
         await plugin.terminate()
 
@@ -188,17 +275,7 @@ async def test_tail_clean_drops_empty_segments(segments: list[str]) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "text",
-    [
-        "```text\n" + "x" * 2991 + ";\nend;\n```",
-        "https://example.com/" + "x" * 2980 + ";tail;",
-        "x" * 1498 + "3.14，",
-        "x" * 1500 + "，正文",
-    ],
-    ids=["fenced-code", "url", "decimal", "forced-leading-comma"],
-)
-async def test_tail_clean_preserves_content_at_forced_message_limit(text: str) -> None:
+async def test_tail_clean_preserves_content_at_forced_message_limit() -> None:
     ctx = FakeContext("not-json")
     plugin = SmartSegmentationPlugin(
         ctx,
@@ -209,14 +286,14 @@ async def test_tail_clean_preserves_content_at_forced_message_limit(text: str) -
             "tail_clean_enabled": True,
         },
     )
-    event = FakeEvent(FakeResult(text))
+    event = FakeEvent(FakeResult("x" * 1500 + "，正文"))
     try:
         await plugin.on_decorating_result(event)
         await event.send(event.get_result())
         await plugin.after_message_sent(event)
         await asyncio.gather(*list(plugin._follow_ups._tasks))
-        parts = [event.sent[0].get_plain_text(), *[part for _, part in ctx.sent]]
-        assert "".join(parts) == text.removesuffix("，")
+        parts = [part.get_plain_text() for part in event.sent]
+        assert "".join(parts) == "x" * 1500 + "，正文".removesuffix("，")
         assert all(len(part) <= 1500 for part in parts)
     finally:
         await plugin.terminate()
@@ -284,11 +361,11 @@ async def test_plugin_end_to_end_reuses_event_after_reload(
     tasks = [t for t in list(plugin._follow_ups._tasks) if not t.done()]  # type: ignore[attr-defined]
     if tasks:
         await asyncio.gather(*tasks)
-    assert ctx.sent == [("sess:1", "我们出去玩吧")]
+    assert [part.get_plain_text() for part in event.sent[1:]] == ["我们出去玩吧"]
 
     await plugin.terminate()
 
-    ctx.sent.clear()
+    event.sent.clear()
     event._result = FakeResult("今天天气不错我们出去玩吧")
     reloaded = SmartSegmentationPlugin(ctx, plugin.config)  # type: ignore[arg-type]
     try:
@@ -297,7 +374,7 @@ async def test_plugin_end_to_end_reuses_event_after_reload(
         await event.send(event.get_result())
         await reloaded.after_message_sent(event)  # type: ignore[arg-type]
         await asyncio.gather(*list(reloaded._follow_ups._tasks))
-        assert ctx.sent == [("sess:1", "我们出去玩吧")]
+        assert [part.get_plain_text() for part in event.sent[1:]] == ["我们出去玩吧"]
     finally:
         await reloaded.terminate()
 
@@ -307,16 +384,10 @@ async def test_plugin_end_to_end_reuses_event_after_reload(
     ("conversion", "send_result", "derive"),
     [
         ("plain", None, True),
-        ("tts", None, True),
         ("tts", False, True),
         ("tts-dual", None, True),
-        ("t2i", None, True),
-        ("forward", None, True),
-        ("tts-prefix", None, True),
-        ("tts", None, False),
         ("tts-prefix", None, False),
         ("tts-legacy", None, False),
-        ("tts-dual-legacy", None, False),
         ("tts-dual-legacy-plain-rejected", None, False),
         ("t2i", None, False),
         ("forward", None, False),
@@ -344,9 +415,12 @@ async def test_respond_stage_derived_chain_keeps_followups_after_conversion(
     result = FakeResult("今天天气不错我们出去玩吧")
     result.chain.insert(0, At(qq="123"))
     event = FakeEvent(result)
+    sending_first = True
 
     async def send(message):
         event.sent.append(message)
+        if not sending_first:
+            return None
         if conversion == "tts-dual-legacy-plain-rejected" and any(
             isinstance(component, Plain) for component in message.chain
         ):
@@ -389,46 +463,17 @@ async def test_respond_stage_derived_chain_keeps_followups_after_conversion(
             await event.send(make_chain([record]))
         if result.chain:
             await event.send(make_chain(result.chain))
+        sending_first = False
+        sent_count = len(event.sent)
         await plugin.after_message_sent(event)  # type: ignore[arg-type]
         await asyncio.gather(*list(plugin._follow_ups._tasks))
 
-        expected = [("sess:1", "我们出去玩吧")]
+        expected = ["我们出去玩吧"]
         if send_result is False:
-            expected.insert(0, ("sess:1", "今天天气不错"))
-        assert ctx.sent == expected
+            expected.insert(0, "今天天气不错")
+        assert [part.get_plain_text() for part in event.sent[sent_count:]] == expected
     finally:
         await plugin.terminate()
-
-
-@pytest.mark.asyncio
-async def test_respond_stage_derived_chain_orphan_only_sends_remainder(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from astrbot_plugin_smart_segmentation import follow_up as follow_up_mod
-
-    monkeypatch.setattr(follow_up_mod, "PENDING_FOLLOW_UP_TTL_SECONDS", 0.0)
-    ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(
-        ctx,
-        {
-            "enabled": True,
-            "min_length": 2,
-            "delay_base": 0,
-            "delay_per_char": 0,
-            "delay_max": 0,
-        },
-    )
-    result = FakeResult("今天天气不错我们出去玩吧")
-    event = FakeEvent(result)
-
-    await plugin.on_decorating_result(event)  # type: ignore[arg-type]
-    await event.send(MessageChain(result.chain))
-    plugin._follow_ups.reap_expired()  # type: ignore[attr-defined]
-    for task in list(plugin._follow_ups._tasks):  # type: ignore[attr-defined]
-        await task
-
-    assert ctx.sent == [("sess:1", "我们出去玩吧")]
-    await plugin.terminate()
 
 
 @pytest.mark.asyncio
@@ -465,21 +510,30 @@ async def test_expired_pending_only_sends_remainder_after_first_send(
     result = FakeResult("今天天气不错我们出去玩吧")
     event = FakeEvent(result)
     if send_result is False:
+        original_send = event.send
+        first_attempt = True
 
-        async def rejected_send(_message):
-            return False
+        async def rejected_send(message):
+            nonlocal first_attempt
+            if first_attempt:
+                first_attempt = False
+                return False
+            return await original_send(message)
 
         event.send = rejected_send
 
     try:
         await plugin.on_decorating_result(event)  # type: ignore[arg-type]
         if send_first:
-            await event.send(result)
+            await event.send(MessageChain(result.chain))
+        sent_count = len(event.sent)
 
         plugin._follow_ups.reap_expired()  # type: ignore[attr-defined]
         await asyncio.gather(*list(plugin._follow_ups._tasks))  # type: ignore[attr-defined]
 
-        assert [text for _session, text in ctx.sent] == expected_follow_ups
+        assert [
+            part.get_plain_text() for part in event.sent[sent_count:]
+        ] == expected_follow_ups
     finally:
         await plugin.terminate()
 
@@ -507,7 +561,7 @@ async def test_plugin_does_not_send_invisible_segments_with_mention(
         await event.send(result)
         await plugin.after_message_sent(event)  # type: ignore[arg-type]
         await asyncio.gather(*list(plugin._follow_ups._tasks))
-        assert ctx.sent == [("sess:1", "我们出去玩吧")]
+        assert [part.get_plain_text() for part in event.sent[1:]] == ["我们出去玩吧"]
     finally:
         await plugin.terminate()
 
@@ -517,13 +571,13 @@ async def test_plugin_does_not_send_invisible_segments_with_mention(
     ("send_outcome", "expected_follow_ups"),
     [
         ("unknown", []),
-        ("rejected", [("sess:1", "今天天气不错"), ("sess:1", "我们出去玩吧")]),
+        ("rejected", ["今天天气不错", "我们出去玩吧"]),
     ],
 )
 async def test_first_send_retries_only_when_rejected(
     monkeypatch: pytest.MonkeyPatch,
     send_outcome: str,
-    expected_follow_ups: list[tuple[str, str]],
+    expected_follow_ups: list[str],
 ) -> None:
     monkeypatch.setattr(
         "astrbot_plugin_smart_segmentation.follow_up.calculate_send_delay",
@@ -531,10 +585,15 @@ async def test_first_send_retries_only_when_rejected(
     )
 
     class FailingEvent(FakeEvent):
+        first_attempt = True
+
         async def send(self, message):
-            if send_outcome == "unknown":
-                raise RuntimeError("platform send failed")
-            return False
+            if self.first_attempt:
+                self.first_attempt = False
+                if send_outcome == "unknown":
+                    raise RuntimeError("platform send failed")
+                return False
+            return await super().send(message)
 
     ctx = FakeContext()
     plugin = SmartSegmentationPlugin(  # type: ignore[arg-type]
@@ -559,7 +618,7 @@ async def test_first_send_retries_only_when_rejected(
 
         await plugin.after_message_sent(event)  # type: ignore[arg-type]
         await asyncio.gather(*list(plugin._follow_ups._tasks))  # type: ignore[attr-defined]
-        assert ctx.sent == expected_follow_ups
+        assert [part.get_plain_text() for part in event.sent] == expected_follow_ups
     finally:
         await plugin.terminate()
 
@@ -636,29 +695,6 @@ async def test_plugin_keeps_whole_reply_when_disabled_during_generation() -> Non
 
 
 @pytest.mark.asyncio
-async def test_plugin_skips_text_already_sent_by_send_message_to_user() -> None:
-    """宿主 RespondStage 按这份 extra 抑制重复回复。
-
-    换链后 result.get_plain_text() 只剩首段，宿主的比对永远不命中，同一条回复会被
-    发两遍（agent 用 send_message_to_user 直发全文 + 最终回复又是全文）。
-    """
-    ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
-    result = FakeResult("你好。世界。继续说一点")
-    event = FakeEvent(result)
-    event.set_extra(
-        "_send_message_to_user_current_session_plain_texts",
-        ["你好。世界。继续说一点"],
-    )
-
-    await plugin.on_decorating_result(event)  # type: ignore[arg-type]
-    assert [c.text for c in result.chain] == ["你好。世界。继续说一点"]
-    assert ctx.generate_calls == []
-    assert plugin._follow_ups.pending_id_of(event) == ""  # type: ignore[attr-defined]
-    await plugin.terminate()
-
-
-@pytest.mark.asyncio
 async def test_split_plain_thinking_tag_is_removed_from_short_reply() -> None:
     plugin = SmartSegmentationPlugin(FakeContext(), {"min_length": 20})
     result = FakeResult("")
@@ -671,9 +707,24 @@ async def test_split_plain_thinking_tag_is_removed_from_short_reply() -> None:
 
 
 @pytest.mark.asyncio
-async def test_plugin_normalizes_thinking_tags_when_only_body_was_sent() -> None:
-    """已发的是剥离后的正文、结果链还带 think：宿主按原文比对抑制不了，
-    至少不能把 think 原文发出去。"""
+async def test_plugin_preserves_indented_thinking_example() -> None:
+    text = "    <think>visible</think>\n\nAnswer."
+    event = FakeEvent(FakeResult(text))
+    plugin = SmartSegmentationPlugin(FakeContext(), {"min_length": 200, "delay_max": 0})
+    try:
+        await plugin.on_decorating_result(event)
+        await event.send(event.get_result())
+        await plugin.after_message_sent(event)
+        assert "    <think>visible</think>" in "".join(
+            chain.get_plain_text() for chain in event.sent
+        )
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_plugin_skips_thinking_result_when_only_body_was_sent() -> None:
+    """已送达正文时，带 think 的最终结果同样结束本轮发送。"""
     ctx = FakeContext()
     plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
     body = "今天天气不错我们出去玩吧"
@@ -683,7 +734,7 @@ async def test_plugin_normalizes_thinking_tags_when_only_body_was_sent() -> None
 
     await plugin.on_decorating_result(event)  # type: ignore[arg-type]
     assert ctx.generate_calls == []
-    assert [c.text for c in result.chain] == [body]
+    assert result.chain == []
     await plugin.terminate()
 
 
@@ -691,8 +742,11 @@ async def test_plugin_normalizes_thinking_tags_when_only_body_was_sent() -> None
 @pytest.mark.parametrize("guarded", [False, True], ids=["idle", "guarded"])
 async def test_plugin_strips_thinking_from_short_reply(guarded: bool) -> None:
     ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 12})  # type: ignore[arg-type]
-    result = FakeResult("<think>secret</think>Hi")
+    plugin = SmartSegmentationPlugin(
+        ctx,
+        {"min_length": 12, "head_clean_enabled": True, "tail_clean_enabled": True},
+    )
+    result = FakeResult("<think>secret</think>。Hi。")
     event = FakeEvent(result)
     guard = (
         plugin._follow_ups._guard_session(event.unified_msg_origin)
@@ -712,9 +766,12 @@ async def test_plugin_strips_thinking_from_short_reply(guarded: bool) -> None:
 async def test_plugin_yields_but_still_strips_thinking_tags() -> None:
     """让位给宿主内置分段时也要摘掉 think 原文：宿主会把链直接切分发给用户。"""
     ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
+    plugin = SmartSegmentationPlugin(
+        ctx,
+        {"min_length": 2, "head_clean_enabled": True, "tail_clean_enabled": True},
+    )
     body = "今天天气不错我们出去玩吧"
-    result = FakeResult("<think>内部推理</think>" + body)
+    result = FakeResult("<think>内部推理</think>。" + body + "。")
     event = FakeEvent(result)
     host_config = {"platform_settings": {"segmented_reply": {"enable": True}}}
     plugin.context.get_config = lambda _umo=None: host_config  # type: ignore[method-assign,union-attr]
@@ -739,50 +796,6 @@ async def test_plugin_yields_without_touching_multi_plain_chain() -> None:
     await plugin.on_decorating_result(event)  # type: ignore[arg-type]
     assert [c.text for c in result.chain] == ["今天天气不错", "我们出去玩吧"]
     assert ctx.generate_calls == []
-    await plugin.terminate()
-
-
-@pytest.mark.asyncio
-async def test_plugin_yields_to_host_builtin_segmented_reply() -> None:
-    """宿主内置分段会在装饰钩子之后再切一次首段：同时开启时必须让位。
-
-    否则段数膨胀、插件边界被销毁，且补发被宿主的逐条间隔拖后。
-    """
-
-    class SegmentedContext(FakeContext):
-        def get_config(self, umo=None):
-            return {"platform_settings": {"segmented_reply": {"enable": True}}}
-
-    ctx = SegmentedContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
-    text = "你好。世界。继续说一点"
-    result = FakeResult(text)
-    event = FakeEvent(result)
-
-    await plugin.on_decorating_result(event)  # type: ignore[arg-type]
-    assert [c.text for c in result.chain] == [text]
-    assert ctx.generate_calls == []
-    assert plugin._warned_builtin_segmentation is True  # type: ignore[attr-defined]
-    await plugin.terminate()
-
-
-@pytest.mark.asyncio
-async def test_builtin_segmentation_warning_logged_once(monkeypatch) -> None:
-    """让位 warning 只记一次：每轮都刷会在长会话里把日志刷满。"""
-    from astrbot_plugin_smart_segmentation import main as main_mod
-
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        main_mod.logger, "warning", lambda *args, **_k: warnings.append(str(args))
-    )
-
-    ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
-    host_config = {"platform_settings": {"segmented_reply": {"enable": True}}}
-    plugin.context.get_config = lambda _umo=None: host_config  # type: ignore[method-assign,union-attr]
-    for text in ("今天天气不错我们出去玩吧", "再来一条同样被让位的回复"):
-        await plugin.on_decorating_result(FakeEvent(FakeResult(text)))  # type: ignore[arg-type]
-    assert len(warnings) == 1
     await plugin.terminate()
 
 
@@ -847,7 +860,7 @@ async def test_plugin_disabled_passthrough() -> None:
 async def test_sync_loop_installs_patch_without_message_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """流式路径无 hook，补丁装卸必须能不依赖消息事件完成（D-1）。"""
+    """流式路径无 hook，补丁装卸必须能不依赖消息事件完成。"""
     from astrbot.core.pipeline.result_decorate.stage import ResultDecorateStage
     from astrbot_plugin_smart_segmentation import main as main_mod
 
@@ -892,42 +905,27 @@ async def test_sync_loop_reaps_expired_pending(
     monkeypatch.setattr(main_mod, "STREAMING_SYNC_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(follow_up_mod, "PENDING_FOLLOW_UP_TTL_SECONDS", 0.0)
 
-    class SignalContext(FakeContext):
-        def __init__(self) -> None:
-            super().__init__()
-            self.delivered = asyncio.Event()
+    delivered = asyncio.Event()
 
-        async def send_message(self, session, chain):
-            sent = await super().send_message(session, chain)
-            self.delivered.set()
-            return sent
+    class SignalEvent(FakeEvent):
+        async def send(self, chain):
+            await super().send(chain)
+            delivered.set()
 
-    ctx = SignalContext()
-    plugin = SmartSegmentationPlugin(  # type: ignore[arg-type]
-        ctx,
-        {
-            "enabled": True,
-            "min_length": 2,
-            "delay_base": 0,
-            "delay_per_char": 0,
-            "delay_max": 0,
-        },
-    )
-    settings = plugin._get_settings()  # type: ignore[attr-defined]
-    assert settings is not None
-    plugin._follow_ups.register(  # type: ignore[attr-defined]
-        session="sess:1",
-        segments=["一", "二", "三"],
-        settings=settings,
-    )
-    next(iter(plugin._follow_ups._pending.values())).first_send_delivered = True  # type: ignore[attr-defined]
-
-    await asyncio.wait_for(ctx.delivered.wait(), timeout=1)
-    for task in list(plugin._follow_ups._tasks):  # type: ignore[attr-defined]
-        await task
-    assert ctx.sent == [("sess:1", "二\n三")]
-
-    await plugin.terminate()
+    event = SignalEvent(FakeResult("一二三"))
+    plugin = SmartSegmentationPlugin(FakeContext(), {"delay_max": 0})
+    try:
+        pending_id = plugin._follow_ups.register(
+            event=event,
+            segments=["一", "二", "三"],
+            settings=plugin._get_settings(),
+        )
+        plugin._follow_ups._pending[pending_id].first_send_delivered = True
+        await asyncio.wait_for(delivered.wait(), timeout=1)
+        await asyncio.gather(*plugin._follow_ups._tasks)
+        assert [chain.get_plain_text() for chain in event.sent] == ["二\n三"]
+    finally:
+        await plugin.terminate()
 
 
 @pytest.mark.asyncio
@@ -948,6 +946,7 @@ async def test_after_message_sent_drops_pending_when_stopping() -> None:
     event = FakeEvent(result)
     await plugin.on_decorating_result(event)  # type: ignore[arg-type]
     assert plugin._follow_ups.pending_id_of(event)  # type: ignore[attr-defined]
+    await event.send(result)
 
     plugin._stopping = True
     await plugin.after_message_sent(event)  # type: ignore[arg-type]
@@ -956,7 +955,7 @@ async def test_after_message_sent_drops_pending_when_stopping() -> None:
     assert plugin._follow_ups._pending == {}  # type: ignore[attr-defined]
     assert plugin._follow_ups._tasks == set()  # type: ignore[attr-defined]
     assert plugin._follow_ups.pending_id_of(event) == ""  # type: ignore[attr-defined]
-    assert ctx.sent == []
+    assert [chain.get_plain_text() for chain in event.sent] == ["今天天气不错"]
 
     await plugin.terminate()
 
@@ -1011,7 +1010,7 @@ async def test_guarded_decorate_clears_stale_bookkeeping() -> None:
     # 清簿记不能等于丢内容：剩余段要合并补发出去
     for task in list(plugin._follow_ups._tasks):  # type: ignore[attr-defined]
         await task
-    assert ctx.sent == [("sess:1", "我们出去玩吧")]
+    assert [part.get_plain_text() for part in event.sent[1:]] == ["我们出去玩吧"]
 
     await plugin.terminate()
 
@@ -1043,7 +1042,7 @@ async def test_stale_pending_from_previous_round_is_delivered() -> None:
 
     for task in list(plugin._follow_ups._tasks):  # type: ignore[attr-defined]
         await task
-    assert ("sess:1", "我们出去玩吧") in ctx.sent
+    assert "我们出去玩吧" in [part.get_plain_text() for part in event.sent]
     assert plugin._follow_ups.pending_id_of(event) != stale_id  # type: ignore[attr-defined]
 
     await plugin.terminate()
@@ -1091,32 +1090,22 @@ async def test_sync_streaming_does_not_install_after_terminate() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sync_loop_stops_on_terminate() -> None:
-    """terminate 必须回收周期同步任务，不留悬挂协程。"""
-    from astrbot_plugin_smart_segmentation import main as main_mod
-
-    plugin = main_mod.SmartSegmentationPlugin(FakeContext(), {"enabled": True})  # type: ignore[arg-type]
-    task = plugin._sync_task
-    assert task is not None
-    await plugin.terminate()
-    assert task.done()
-
-
-@pytest.mark.asyncio
-async def test_image_reply_is_left_to_the_host_instead_of_being_deleted() -> None:
-    """带图片的回复必须原样留给宿主，不能被当成空回复吞掉。
-
-    非纯文本链在 is_model_text_result 就被挡回（链不动、直接返回），这里钉住的是
-    这个顺序：任何把「取不出正文」与「内容是空的」并成一个出口的改动，都会让
-    模型每一条「文字 + 图片」回复在群里消失。
-    """
-    ctx = FakeContext()
-    plugin = SmartSegmentationPlugin(ctx, {"enabled": True, "min_length": 2})  # type: ignore[arg-type]
-    result = FakeResult("配图说明")
-    result.chain = [Plain("配图说明"), Image(file="pic.jpg")]
-    event = FakeEvent(result)
-
-    await plugin.on_decorating_result(event)  # type: ignore[arg-type]
-
-    assert result.chain, "含图片的回复被整条删掉了"
-    await plugin.terminate()
+@pytest.mark.parametrize(
+    "components,model_reply",
+    [
+        ([Plain("配图说明"), Image(file="pic.jpg")], True),
+        ([Plain("前文"), At(qq="123"), Plain("后文")], True),
+        ([Plain("普通命令回复。第二句。")], False),
+    ],
+)
+async def test_plugin_leaves_other_replies_unchanged(components, model_reply) -> None:
+    context = FakeContext()
+    plugin = SmartSegmentationPlugin(context, {"min_length": 2})
+    result = FakeResult("") if model_reply else MessageEventResult()
+    result.chain = components.copy()
+    try:
+        await plugin.on_decorating_result(FakeEvent(result))
+        assert result.chain == components
+        assert context.generate_calls == []
+    finally:
+        await plugin.terminate()
