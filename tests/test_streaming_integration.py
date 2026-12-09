@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +74,61 @@ async def test_patch_wraps_real_streaming_result() -> None:
             "第二句。",
         ]
     finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_stream_waits_for_previous_session_followups() -> None:
+    previous_started, release_previous = asyncio.Event(), asyncio.Event()
+    consumed = 0
+
+    async def source():
+        nonlocal consumed
+        consumed += 1
+        yield MessageChain([Plain("第一句。第二句。")])
+
+    plugin = SmartSegmentationPlugin(
+        _FakeContext(),  # type: ignore[arg-type]
+        {"streaming_compat_enabled": True, "streaming_min_chars": 2},
+    )
+    result = MessageEventResult(
+        result_content_type=ResultContentType.STREAMING_RESULT,
+        async_stream=source(),
+    )
+    event = _FakeEvent(result)
+
+    async def send_previous_follow_up():
+        previous_started.set()
+        await release_previous.wait()
+
+    previous = plugin._follow_ups._track(
+        send_previous_follow_up,
+        event.unified_msg_origin,
+        event,  # type: ignore[arg-type]
+    )
+    try:
+        await asyncio.wait_for(previous_started.wait(), timeout=1)
+        async for _ in ResultDecorateStage.process(ResultDecorateStage(), event):
+            pass
+
+        stream = result.async_stream
+        first_task = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        assert consumed == 0
+        assert not first_task.done()
+
+        release_previous.set()
+        await previous
+        first = await first_task
+        remainder = [chain async for chain in stream]
+        texts = [first.get_plain_text(), *(chain.get_plain_text() for chain in remainder)]
+        assert texts == [
+            "第一句。",
+            "第二句。",
+        ]
+    finally:
+        release_previous.set()
+        await previous
         await plugin.terminate()
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from typing import Any
 
 from astrbot.api import logger
@@ -166,6 +166,8 @@ def _make_flush_chain(
 async def stream_realtime_segments(
     stream: AsyncGenerator[MessageChain, None],
     settings: SegmentationSettings,
+    *,
+    wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[MessageChain, None]:
     buffer = ""
     tail_context = ""
@@ -262,6 +264,8 @@ async def stream_realtime_segments(
         return segments
 
     try:
+        if wait_for_session_idle is not None:
+            await wait_for_session_idle()
         async for chain in stream:
             # 带 type 的链（break / audio_chunk / reasoning / tool_call 等）承载业务
             # 语义（如 webchat 的音频播放、对话分段），不能拆也不能丢：先把待发
@@ -327,7 +331,7 @@ def decorate_streaming_result(
     result: MessageEventResult,
     settings: SegmentationSettings,
     *,
-    is_guarded: bool,
+    wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     if not settings.streaming_compat_enabled:
         return
@@ -338,8 +342,6 @@ def decorate_streaming_result(
     # （aiocqhttp 默认如此）：本插件实时分段的边界到不了用户，只多一层缓冲延迟。
     if not event.platform_meta.support_streaming_message:
         return
-    if is_guarded:
-        return
     if event.get_extra(STREAMING_WRAPPED_KEY, False):
         return
 
@@ -347,6 +349,10 @@ def decorate_streaming_result(
     if stream is None:
         return
 
-    result.async_stream = stream_realtime_segments(stream, settings)
+    result.async_stream = stream_realtime_segments(
+        stream,
+        settings,
+        wait_for_session_idle=wait_for_session_idle,
+    )
     event.set_extra(STREAMING_WRAPPED_KEY, True)
     logger.info("智能分段已接管流式输出，将按实时断句分段发送")

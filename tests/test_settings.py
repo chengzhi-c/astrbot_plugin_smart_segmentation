@@ -49,6 +49,15 @@ class TestLoadSettings:
         config["tail_clean_marks"] = []
         assert load_settings(config).tail_clean_marks == ""
 
+    @pytest.mark.parametrize("value", [None, 1, ["？", 1]])
+    def test_invalid_cleaning_marks_use_defaults(self, value) -> None:
+        settings = load_settings(
+            {"head_clean_marks": value, "tail_clean_marks": value}
+        )
+        defaults = SegmentationSettings()
+        assert settings.head_clean_marks == defaults.head_clean_marks
+        assert settings.tail_clean_marks == defaults.tail_clean_marks
+
     def test_disabled_returns_none(self) -> None:
         assert load_settings({"enabled": False}) is None
 

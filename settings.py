@@ -94,6 +94,15 @@ def _bounded_float(
     return min(upper, max(lower, as_float(config.get(key, default), default)))
 
 
+def _cleaning_marks(config: Mapping[str, Any], key: str, default: str) -> str:
+    value = config.get(key, default)
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(mark, str) for mark in value
+    ):
+        return "".join(value)
+    return default
+
+
 def load_settings(config: Mapping[str, Any]) -> SegmentationSettings | None:
     """Return settings when enabled, otherwise None."""
     defaults = _DEFAULTS
@@ -163,15 +172,15 @@ def load_settings(config: Mapping[str, Any]) -> SegmentationSettings | None:
             config.get("head_clean_enabled", defaults.head_clean_enabled),
             defaults.head_clean_enabled,
         ),
-        head_clean_marks="".join(
-            config.get("head_clean_marks", defaults.head_clean_marks)
+        head_clean_marks=_cleaning_marks(
+            config, "head_clean_marks", defaults.head_clean_marks
         ),
         tail_clean_enabled=as_bool(
             config.get("tail_clean_enabled", defaults.tail_clean_enabled),
             defaults.tail_clean_enabled,
         ),
-        tail_clean_marks="".join(
-            config.get("tail_clean_marks", defaults.tail_clean_marks)
+        tail_clean_marks=_cleaning_marks(
+            config, "tail_clean_marks", defaults.tail_clean_marks
         ),
         streaming_compat_enabled=as_bool(
             config.get(

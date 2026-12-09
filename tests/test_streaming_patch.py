@@ -16,10 +16,13 @@ def _settings() -> SegmentationSettings:
 
 
 def _manager(token: str = "mine") -> StreamingPatchManager:
+    async def wait_for_session_idle(_session: str) -> None:
+        pass
+
     return StreamingPatchManager(
         owner_token=token,
         get_settings=_settings,
-        is_session_guarded=lambda _session: False,
+        wait_for_session_idle=wait_for_session_idle,
     )
 
 

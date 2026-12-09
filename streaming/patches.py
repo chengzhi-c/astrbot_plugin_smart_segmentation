@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from astrbot.api import logger
@@ -36,12 +36,12 @@ class StreamingPatchManager:
         *,
         owner_token: str,
         get_settings: Callable[[], SegmentationSettings | None],
-        is_session_guarded: Callable[[str], bool],
+        wait_for_session_idle: Callable[[str], Awaitable[None]],
     ) -> None:
         self._owner_token = owner_token
         self._instance_id: int | None = None
         self._get_settings = get_settings
-        self._is_session_guarded = is_session_guarded
+        self._wait_for_session_idle = wait_for_session_idle
         self._stopping = False
         self._desired_enabled = False
         self._holder: Any = None
@@ -203,7 +203,7 @@ class StreamingPatchManager:
                             event,
                             result,
                             settings,
-                            is_guarded=manager._is_session_guarded(
+                            wait_for_session_idle=lambda: manager._wait_for_session_idle(
                                 event.unified_msg_origin,
                             ),
                         )

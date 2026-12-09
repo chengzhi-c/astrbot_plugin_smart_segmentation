@@ -105,7 +105,7 @@ class SmartSegmentationPlugin(Star):
             self._streaming = StreamingPatchManager(
                 owner_token=self._instance_token,
                 get_settings=self._get_settings,
-                is_session_guarded=self._follow_ups.is_session_guarded,
+                wait_for_session_idle=self._follow_ups.wait_for_session_idle,
             )
         return self._streaming
 
@@ -127,9 +127,7 @@ class SmartSegmentationPlugin(Star):
             return
         is_guarded = self._follow_ups.is_session_guarded(event.unified_msg_origin)
         if is_guarded:
-            # 上一轮补发进行中，本轮不分段。剩余段排在串行链后面，而本轮整条回复
-            # 由宿主直接发出、不排在链里，旧内容可能落在这条新回复之后——不能为了
-            # 顺序去阻塞回复。
+            # 同一事件对象可能还挂着上一轮的补发记录；新结果继续分段，但不能继承旧簿记。
             self._follow_ups.flush_stale(self._follow_ups.pending_id_of(event))
             self._follow_ups.clear_extras(event)
 
@@ -190,9 +188,6 @@ class SmartSegmentationPlugin(Star):
         reply_prefix = platform_settings.get("reply_prefix", "") or ""
         if self._already_sent(event, result, outbound_text, reply_prefix):
             return
-        if is_guarded:
-            apply_outbound_text()
-            return
 
         platform_name = event.get_platform_name()
         if platform_name == "wecom_ai_bot" or (
@@ -226,6 +221,7 @@ class SmartSegmentationPlugin(Star):
             apply_outbound_text(clean=False)
             return
         segments = await self._segmenter.segment(event, outbound_text, settings)
+        await self._follow_ups.wait_for_session_idle(event.unified_msg_origin)
         if self._stopping or self._get_settings() is None:
             # 停止或禁用可能落在模型调用期间；此时换链会让后续段被丢弃。
             logger.debug("智能分段跳过：插件已停止或禁用")

@@ -1016,6 +1016,76 @@ async def test_guarded_decorate_clears_stale_bookkeeping() -> None:
 
 
 @pytest.mark.asyncio
+async def test_next_round_is_segmented_after_previous_followups() -> None:
+    follow_up_started, release_follow_up = asyncio.Event(), asyncio.Event()
+    send_order: list[tuple[str, str]] = []
+
+    class RoundEvent(FakeEvent):
+        def __init__(
+            self,
+            result: FakeResult,
+            name: str,
+            *,
+            block_follow_up: bool = False,
+        ):
+            super().__init__(result)
+            self.name = name
+            self.block_follow_up = block_follow_up
+
+        async def send(self, message):
+            if self.block_follow_up and self.sent:
+                follow_up_started.set()
+                await release_follow_up.wait()
+            self.sent.append(message)
+            send_order.append((self.name, message.get_plain_text()))
+
+    ctx = FakeContext()
+    plugin = SmartSegmentationPlugin(
+        ctx, {"enabled": True, "min_length": 2, "delay_max": 0}
+    )  # type: ignore[arg-type]
+    first = RoundEvent(
+        FakeResult("今天天气不错我们出去玩吧"), "first", block_follow_up=True
+    )
+    first_hook = None
+    second_hook = None
+    try:
+        await plugin.on_decorating_result(first)  # type: ignore[arg-type]
+        await first.send(first.get_result())
+        first_hook = asyncio.create_task(plugin.after_message_sent(first))  # type: ignore[arg-type]
+        await asyncio.wait_for(follow_up_started.wait(), timeout=1)
+
+        second = RoundEvent(FakeResult("今天天气不错我们出去玩吧"), "second")
+        second_hook = asyncio.create_task(plugin.on_decorating_result(second))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+
+        assert len(ctx.generate_calls) == 2
+        assert not second_hook.done(), "新回复应等上一轮余段发完后再交给宿主发送"
+
+        release_follow_up.set()
+        await first_hook
+        await second_hook
+        assert [component.text for component in second.get_result().chain] == [
+            "今天天气不错"
+        ]
+
+        await second.send(second.get_result())
+        await plugin.after_message_sent(second)  # type: ignore[arg-type]
+        assert [name for name, _ in send_order] == [
+            "first",
+            "first",
+            "second",
+            "second",
+        ]
+    finally:
+        release_follow_up.set()
+        if first_hook is not None:
+            await first_hook
+        if second_hook is not None:
+            await second_hook
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
 async def test_stale_pending_from_previous_round_is_delivered() -> None:
     """上一轮首段已发送但没有 after hook 时，下一轮先交付余段。"""
     ctx = FakeContext()

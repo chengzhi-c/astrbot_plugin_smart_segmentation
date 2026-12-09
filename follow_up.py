@@ -101,6 +101,12 @@ class FollowUpDispatcher:
     def is_session_guarded(self, session: str) -> bool:
         return session in self._guards
 
+    async def wait_for_session_idle(self, session: str) -> None:
+        lock = self._session_locks.get(session)
+        if lock is not None:
+            async with lock:
+                pass
+
     # --- event bookkeeping (de-dupe + pending handoff) ---
 
     def mark_pending(self, event: Any, pending_id: str, result: Any) -> None:
