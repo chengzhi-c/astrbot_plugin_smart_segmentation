@@ -96,7 +96,7 @@ def _bounded_float(
 
 def _cleaning_marks(config: Mapping[str, Any], key: str, default: str) -> str:
     value = config.get(key, default)
-    if isinstance(value, (list, tuple)) and all(
+    if isinstance(value, list) and all(
         isinstance(mark, str) for mark in value
     ):
         return "".join(value)

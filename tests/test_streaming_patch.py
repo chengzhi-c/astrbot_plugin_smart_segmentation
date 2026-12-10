@@ -19,10 +19,18 @@ def _manager(token: str = "mine") -> StreamingPatchManager:
     async def wait_for_session_idle(_session: str) -> None:
         pass
 
+    async def queue_session_turn(_event):
+        return None
+
+    def finish_session_turn(_event, _turn) -> None:
+        pass
+
     return StreamingPatchManager(
         owner_token=token,
         get_settings=_settings,
         wait_for_session_idle=wait_for_session_idle,
+        queue_session_turn=queue_session_turn,
+        finish_session_turn=finish_session_turn,
     )
 
 

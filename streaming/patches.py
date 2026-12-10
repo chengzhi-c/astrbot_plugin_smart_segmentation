@@ -37,11 +37,15 @@ class StreamingPatchManager:
         owner_token: str,
         get_settings: Callable[[], SegmentationSettings | None],
         wait_for_session_idle: Callable[[str], Awaitable[None]],
+        queue_session_turn: Callable[[AstrMessageEvent], Awaitable[Any]],
+        finish_session_turn: Callable[[AstrMessageEvent, Any], None],
     ) -> None:
         self._owner_token = owner_token
         self._instance_id: int | None = None
         self._get_settings = get_settings
         self._wait_for_session_idle = wait_for_session_idle
+        self._queue_session_turn = queue_session_turn
+        self._finish_session_turn = finish_session_turn
         self._stopping = False
         self._desired_enabled = False
         self._holder: Any = None
@@ -205,6 +209,13 @@ class StreamingPatchManager:
                             settings,
                             wait_for_session_idle=lambda: manager._wait_for_session_idle(
                                 event.unified_msg_origin,
+                            ),
+                            queue_session_turn=lambda: manager._queue_session_turn(
+                                event,
+                            ),
+                            finish_session_turn=lambda turn: manager._finish_session_turn(
+                                event,
+                                turn,
                             ),
                         )
             except Exception as exc:

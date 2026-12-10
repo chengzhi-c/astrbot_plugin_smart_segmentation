@@ -168,6 +168,8 @@ async def stream_realtime_segments(
     settings: SegmentationSettings,
     *,
     wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
+    queue_session_turn: Callable[[], Awaitable[Any]] | None = None,
+    finish_session_turn: Callable[[Any], None] | None = None,
 ) -> AsyncGenerator[MessageChain, None]:
     buffer = ""
     tail_context = ""
@@ -263,7 +265,11 @@ async def stream_realtime_segments(
             segments = [segment for segment in segments if has_visible_text(segment)]
         return segments
 
+    session_turn = None
     try:
+        session_turn = (
+            await queue_session_turn() if queue_session_turn is not None else None
+        )
         if wait_for_session_idle is not None:
             await wait_for_session_idle()
         async for chain in stream:
@@ -323,7 +329,11 @@ async def stream_realtime_segments(
             yield flushed
         raise
     finally:
-        await stream.aclose()
+        try:
+            if session_turn is not None and finish_session_turn is not None:
+                finish_session_turn(session_turn)
+        finally:
+            await stream.aclose()
 
 
 def decorate_streaming_result(
@@ -332,6 +342,8 @@ def decorate_streaming_result(
     settings: SegmentationSettings,
     *,
     wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
+    queue_session_turn: Callable[[], Awaitable[Any]] | None = None,
+    finish_session_turn: Callable[[Any], None] | None = None,
 ) -> None:
     if not settings.streaming_compat_enabled:
         return
@@ -353,6 +365,8 @@ def decorate_streaming_result(
         stream,
         settings,
         wait_for_session_idle=wait_for_session_idle,
+        queue_session_turn=queue_session_turn,
+        finish_session_turn=finish_session_turn,
     )
     event.set_extra(STREAMING_WRAPPED_KEY, True)
     logger.info("智能分段已接管流式输出，将按实时断句分段发送")

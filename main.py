@@ -106,6 +106,10 @@ class SmartSegmentationPlugin(Star):
                 owner_token=self._instance_token,
                 get_settings=self._get_settings,
                 wait_for_session_idle=self._follow_ups.wait_for_session_idle,
+                queue_session_turn=lambda event: self._follow_ups.queue_session_turn(
+                    event, event.unified_msg_origin
+                ),
+                finish_session_turn=self._follow_ups.finish_session_turn,
             )
         return self._streaming
 
@@ -220,15 +224,25 @@ class SmartSegmentationPlugin(Star):
             # 停止中不要再打一次分段模型：既浪费额度，也会拖住卸载。
             apply_outbound_text(clean=False)
             return
-        segments = await self._segmenter.segment(event, outbound_text, settings)
-        await self._follow_ups.wait_for_session_idle(event.unified_msg_origin)
+        session_turn = self._follow_ups.begin_session_turn(
+            event, event.unified_msg_origin
+        )
+        try:
+            segments = await self._segmenter.segment(event, outbound_text, settings)
+            await self._follow_ups.wait_for_session_turn(session_turn)
+            await self._follow_ups.wait_for_session_idle(event.unified_msg_origin)
+        except BaseException:
+            self._follow_ups.finish_session_turn(event, session_turn)
+            raise
         if self._stopping or self._get_settings() is None:
             # 停止或禁用可能落在模型调用期间；此时换链会让后续段被丢弃。
             logger.debug("智能分段跳过：插件已停止或禁用")
             apply_outbound_text(clean=False)
+            self._follow_ups.finish_session_turn(event, session_turn)
             return
         if not segments:
             apply_outbound_text()
+            self._follow_ups.finish_session_turn(event, session_turn)
             return
 
         # 内容校验完成后再清理，否则删掉逗号会被判为模型改写而退回本地分段。
@@ -247,18 +261,21 @@ class SmartSegmentationPlugin(Star):
         ):
             segments.pop(0)
         if not segments:
+            self._follow_ups.finish_session_turn(event, session_turn)
             result.chain.clear()
             return
         first_segment = segments[0]
         # 先换链再登记是刻意顺序：登记成功但换链失败会造成补发 + 原链全文
         # 重复发送，比当前的失败模式（补发缺失）更差。
         if not replace_plain_text_chain(result, first_segment):
+            self._follow_ups.finish_session_turn(event, session_turn)
             return
 
         pending_id = self._follow_ups.register(
             event=event,
             segments=segments,
             settings=settings,
+            session_turn=session_turn,
         )
         self._follow_ups.mark_pending(event, pending_id, result)
         self._follow_ups.track_first_send(event)
@@ -296,31 +313,35 @@ class SmartSegmentationPlugin(Star):
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent) -> None:
-        settings = self._get_settings()
-        pending_id = self._follow_ups.pending_id_of(event)
-        if settings is None or self._stopping:
-            if pending_id:
-                self._follow_ups.discard(pending_id)
+        session_turn = self._follow_ups.session_turn_of(event)
+        try:
+            settings = self._get_settings()
+            pending_id = self._follow_ups.pending_id_of(event)
+            if settings is None or self._stopping:
+                if pending_id:
+                    self._follow_ups.discard(pending_id)
+                self._follow_ups.clear_extras(event)
+                return
+
+            if not pending_id:
+                self._follow_ups.clear_extras(event)
+                return
+
+            pending = self._follow_ups.pop(pending_id)
             self._follow_ups.clear_extras(event)
-            return
+            if pending is None or not pending.segments:
+                return
+            if not pending.first_send_delivered and not pending.first_send_failed:
+                return
 
-        if not pending_id:
-            self._follow_ups.clear_extras(event)
-            return
-
-        pending = self._follow_ups.pop(pending_id)
-        self._follow_ups.clear_extras(event)
-        if pending is None or not pending.segments:
-            return
-        if not pending.first_send_delivered and not pending.first_send_failed:
-            return
-
-        task = self._follow_ups.schedule(
-            pending,
-            start_index=1 if pending.first_send_delivered else 0,
-        )
-        if task is not None:
-            await task
+            task = self._follow_ups.schedule(
+                pending,
+                start_index=1 if pending.first_send_delivered else 0,
+            )
+            if task is not None:
+                await task
+        finally:
+            self._follow_ups.finish_session_turn(event, session_turn)
 
     async def terminate(self) -> None:
         self._stopping = True

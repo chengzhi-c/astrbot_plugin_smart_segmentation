@@ -30,8 +30,16 @@ _PENDING_RECORD_EXTRA_KEY = "smart_segmentation_pending_record"
 _APPLIED_EXTRA_KEY = "smart_segmentation_applied_result"
 _FIRST_SEND_DISPATCHER_EXTRA_KEY = "smart_segmentation_first_send_dispatcher"
 _FIRST_PLAIN_ATTR = "_smart_segmentation_first_plain"
+_SESSION_TURN_EXTRA_KEY = "smart_segmentation_session_turn"
 # 宿主与其他插件读取此列表，确认当前事件已发往当前会话的文本。
 SENT_TEXTS_EXTRA_KEY = "_send_message_to_user_current_session_plain_texts"
+
+
+@dataclass(slots=True)
+class SessionTurn:
+    session: str
+    ready: asyncio.Future[None]
+    previous: SessionTurn | None = None
 
 
 @dataclass(slots=True)
@@ -43,6 +51,7 @@ class PendingFollowUp:
     delay_max: float
     expires_at: float
     event: AstrMessageEvent
+    session_turn: SessionTurn | None = None
     first_send_delivered: bool = False
     first_send_failed: bool = False
     first_send_unknown: bool = False
@@ -64,6 +73,8 @@ class FollowUpDispatcher:
         self._session_locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
         )
+        # A turn spans the host's initial send and the plugin's follow-up hook.
+        self._session_turns: dict[str, SessionTurn] = {}
         self._guards: set[str] = set()
         self._stopping = False
         # 旧宿主没有后台任务注册接口，保留原来的插件内任务管理。
@@ -94,6 +105,15 @@ class FollowUpDispatcher:
                 )
         self._tasks.clear()
         self._pending_waiters.clear()
+        for pending in self._pending.values():
+            self.finish_session_turn(pending.event, pending.session_turn)
+        turns = list(self._session_turns.values())
+        while turns:
+            turn = turns.pop()
+            if turn.previous is not None:
+                turns.append(turn.previous)
+            self.finish_session_turn(turn=turn)
+        self._session_turns.clear()
         self._session_locks.clear()
         self._pending.clear()
         self._guards.clear()
@@ -106,6 +126,50 @@ class FollowUpDispatcher:
         if lock is not None:
             async with lock:
                 pass
+
+    def begin_session_turn(self, event: Any, session: str) -> SessionTurn:
+        previous = self._session_turns.get(session)
+        turn = SessionTurn(
+            session=session,
+            ready=asyncio.get_running_loop().create_future(),
+            previous=previous,
+        )
+        self._session_turns[session] = turn
+        event.set_extra(_SESSION_TURN_EXTRA_KEY, turn)
+        return turn
+
+    async def wait_for_session_turn(self, turn: SessionTurn) -> None:
+        if turn.previous is not None:
+            await asyncio.shield(turn.previous.ready)
+
+    async def queue_session_turn(self, event: Any, session: str) -> SessionTurn:
+        turn = self.begin_session_turn(event, session)
+        try:
+            await self.wait_for_session_turn(turn)
+        except BaseException:
+            self.finish_session_turn(event, turn)
+            raise
+        return turn
+
+    def session_turn_of(self, event: Any) -> SessionTurn | None:
+        return event.get_extra(_SESSION_TURN_EXTRA_KEY, None)
+
+    def finish_session_turn(
+        self,
+        event: Any = None,
+        turn: SessionTurn | None = None,
+    ) -> None:
+        if turn is None:
+            return
+        if (
+            event is not None
+            and event.get_extra(_SESSION_TURN_EXTRA_KEY, None) is turn
+        ):
+            event.set_extra(_SESSION_TURN_EXTRA_KEY, None)
+        if not turn.ready.done():
+            turn.ready.set_result(None)
+        if self._session_turns.get(turn.session) is turn:
+            self._session_turns.pop(turn.session)
 
     # --- event bookkeeping (de-dupe + pending handoff) ---
 
@@ -211,6 +275,7 @@ class FollowUpDispatcher:
         event: AstrMessageEvent,
         segments: list[str],
         settings: SegmentationSettings,
+        session_turn: SessionTurn | None = None,
     ) -> str:
         self.reap_expired()
         pending_id = uuid4().hex
@@ -222,6 +287,7 @@ class FollowUpDispatcher:
             delay_max=settings.delay_max,
             expires_at=time.monotonic() + PENDING_FOLLOW_UP_TTL_SECONDS,
             event=event,
+            session_turn=session_turn,
         )
         self._hold_pending(pending_id, pending)
         return pending_id
@@ -304,6 +370,7 @@ class FollowUpDispatcher:
         if self._stopping or not (
             pending.first_send_delivered or pending.first_send_failed
         ):
+            self.finish_session_turn(pending.event, pending.session_turn)
             return
         start_index = 1 if pending.first_send_delivered else 0
         logger.warning(
@@ -311,10 +378,13 @@ class FollowUpDispatcher:
             len(pending.segments) - start_index,
         )
         # 与正常补发共用会话锁，保持发送顺序。
-        self._track(
+        task = self._track(
             lambda: self._run_orphan(pending, start_index=start_index),
             pending.session,
             pending.event,
+        )
+        task.add_done_callback(
+            lambda _: self.finish_session_turn(pending.event, pending.session_turn)
         )
 
     async def _run_orphan(

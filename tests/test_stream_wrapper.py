@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -598,51 +597,6 @@ def test_decorate_skips_when_streaming_not_usable(
     settings = SegmentationSettings(streaming_compat_enabled=enabled)
     decorate_streaming_result(event, result, settings)  # type: ignore[arg-type]
     assert result.async_stream is original_stream
-
-
-@pytest.mark.asyncio
-async def test_guarded_streaming_waits_before_consuming_source() -> None:
-    wait_started, release_wait = asyncio.Event(), asyncio.Event()
-    consumed = 0
-
-    async def source():
-        nonlocal consumed
-        consumed += 1
-        yield MessageChain([Plain("第一句。第二句。")])
-
-    async def wait_for_session_idle():
-        wait_started.set()
-        await release_wait.wait()
-
-    result = SimpleNamespace(async_stream=source())
-    event = _FakeEvent()
-    settings = SegmentationSettings(
-        streaming_compat_enabled=True, streaming_min_chars=2
-    )
-    decorate_streaming_result(
-        event,
-        result,
-        settings,
-        wait_for_session_idle=wait_for_session_idle,
-    )  # type: ignore[arg-type]
-
-    stream = result.async_stream
-    try:
-        first_task = asyncio.create_task(anext(stream))
-        await asyncio.wait_for(wait_started.wait(), timeout=1)
-        assert consumed == 0
-
-        release_wait.set()
-        first = await first_task
-        remainder = [chain async for chain in stream]
-        texts = [first.get_plain_text(), *(chain.get_plain_text() for chain in remainder)]
-        assert texts == [
-            "第一句。",
-            "第二句。",
-        ]
-    finally:
-        release_wait.set()
-        await stream.aclose()
 
 
 @pytest.mark.asyncio

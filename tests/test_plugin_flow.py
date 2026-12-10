@@ -690,7 +690,89 @@ async def test_plugin_keeps_whole_reply_when_disabled_during_generation() -> Non
         await plugin.on_decorating_result(event)
         assert event.get_result().get_plain_text() == source
         assert plugin._follow_ups.pending_id_of(event) == ""
+
+        await event.send(event.get_result())
+        await plugin.after_message_sent(event)
+
+        ctx.llm_generate = generate
+        config["enabled"] = True
+        next_event = FakeEvent(FakeResult(source))
+        await asyncio.wait_for(plugin.on_decorating_result(next_event), timeout=1)
+        assert next_event.get_result().get_plain_text() == "今天天气不错"
+        await next_event.send(next_event.get_result())
+        await plugin.after_message_sent(next_event)
     finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_unsegmented_reply_does_not_strand_session_turn() -> None:
+    plugin = SmartSegmentationPlugin(FakeContext(), {"min_length": 100})
+    first = FakeEvent(FakeResult("short"))
+    second = FakeEvent(FakeResult("short"))
+    try:
+        await plugin.on_decorating_result(first)
+        first.get_result().chain.clear()  # 下游插件清空后，宿主不会触发 after_message_sent
+        await asyncio.wait_for(plugin.on_decorating_result(second), timeout=1)
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_reused_event_finishes_the_original_session_turn() -> None:
+    follow_up_started, release_follow_up = asyncio.Event(), asyncio.Event()
+    second_generation_finished = asyncio.Event()
+
+    class ReusedEvent(FakeEvent):
+        async def send(self, message):
+            if self.sent:
+                follow_up_started.set()
+                await release_follow_up.wait()
+            await super().send(message)
+
+    context = FakeContext()
+    original_generate = context.llm_generate
+    generate_calls = 0
+
+    async def generate(**kwargs):
+        nonlocal generate_calls
+        generate_calls += 1
+        result = await original_generate(**kwargs)
+        if generate_calls == 2:
+            second_generation_finished.set()
+        return result
+
+    context.llm_generate = generate
+    plugin = SmartSegmentationPlugin(
+        context, {"min_length": 2, "delay_max": 0}
+    )  # type: ignore[arg-type]
+    source = "今天天气不错我们出去玩吧"
+    event = ReusedEvent(FakeResult(source))
+    first_hook = None
+    second_reply = None
+    try:
+        await plugin.on_decorating_result(event)  # type: ignore[arg-type]
+        await event.send(event.get_result())
+        first_hook = asyncio.create_task(
+            plugin.after_message_sent(event)  # type: ignore[arg-type]
+        )
+        await asyncio.wait_for(follow_up_started.wait(), timeout=1)
+
+        event._result = FakeResult(source)
+        second_reply = asyncio.create_task(
+            plugin.on_decorating_result(event)  # type: ignore[arg-type]
+        )
+        await asyncio.wait_for(second_generation_finished.wait(), timeout=1)
+        release_follow_up.set()
+        await first_hook
+        await asyncio.wait_for(second_reply, timeout=1)
+        assert event.get_result().get_plain_text() == "今天天气不错"
+    finally:
+        release_follow_up.set()
+        if first_hook is not None:
+            await first_hook
+        if second_reply is not None:
+            await asyncio.gather(second_reply, return_exceptions=True)
         await plugin.terminate()
 
 
@@ -1018,70 +1100,95 @@ async def test_guarded_decorate_clears_stale_bookkeeping() -> None:
 @pytest.mark.asyncio
 async def test_next_round_is_segmented_after_previous_followups() -> None:
     follow_up_started, release_follow_up = asyncio.Event(), asyncio.Event()
-    send_order: list[tuple[str, str]] = []
+    second_model_started, release_second_model = asyncio.Event(), asyncio.Event()
+    second_first_started, release_second_first = asyncio.Event(), asyncio.Event()
+    send_order: list[tuple[FakeEvent, str]] = []
+    second = None
 
     class RoundEvent(FakeEvent):
-        def __init__(
-            self,
-            result: FakeResult,
-            name: str,
-            *,
-            block_follow_up: bool = False,
-        ):
-            super().__init__(result)
-            self.name = name
-            self.block_follow_up = block_follow_up
-
         async def send(self, message):
-            if self.block_follow_up and self.sent:
+            if self is first and self.sent:
                 follow_up_started.set()
                 await release_follow_up.wait()
-            self.sent.append(message)
-            send_order.append((self.name, message.get_plain_text()))
+            if self is second and not self.sent:
+                second_first_started.set()
+                await release_second_first.wait()
+            await super().send(message)
+            send_order.append((self, message.get_plain_text()))
 
     ctx = FakeContext()
+    original_generate = ctx.llm_generate
+    model_calls = 0
+
+    async def generate_in_order(**kwargs):
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 2:
+            second_model_started.set()
+            await release_second_model.wait()
+        return await original_generate(**kwargs)
+
+    ctx.llm_generate = generate_in_order
     plugin = SmartSegmentationPlugin(
         ctx, {"enabled": True, "min_length": 2, "delay_max": 0}
     )  # type: ignore[arg-type]
-    first = RoundEvent(
-        FakeResult("今天天气不错我们出去玩吧"), "first", block_follow_up=True
-    )
+    first = RoundEvent(FakeResult("今天天气不错我们出去玩吧"))
     first_hook = None
-    second_hook = None
+    second_reply = None
+    third_reply = None
     try:
         await plugin.on_decorating_result(first)  # type: ignore[arg-type]
         await first.send(first.get_result())
         first_hook = asyncio.create_task(plugin.after_message_sent(first))  # type: ignore[arg-type]
         await asyncio.wait_for(follow_up_started.wait(), timeout=1)
 
-        second = RoundEvent(FakeResult("今天天气不错我们出去玩吧"), "second")
-        second_hook = asyncio.create_task(plugin.on_decorating_result(second))  # type: ignore[arg-type]
+        second = RoundEvent(FakeResult("今天天气不错我们出去玩吧"))
+        third = RoundEvent(FakeResult("今天天气不错我们出去玩吧"))
+
+        async def send_reply(event: RoundEvent):
+            await plugin.on_decorating_result(event)  # type: ignore[arg-type]
+            await event.send(event.get_result())
+            await plugin.after_message_sent(event)  # type: ignore[arg-type]
+
+        second_reply = asyncio.create_task(send_reply(second))
+        await asyncio.wait_for(second_model_started.wait(), timeout=1)
+        third_reply = asyncio.create_task(send_reply(third))
         await asyncio.sleep(0)
 
+        assert model_calls == 3
         assert len(ctx.generate_calls) == 2
-        assert not second_hook.done(), "新回复应等上一轮余段发完后再交给宿主发送"
+        assert not second_reply.done(), "新回复应等上一轮余段发完后再交给宿主发送"
+        assert not third_reply.done()
+        assert not second.sent and not third.sent
 
         release_follow_up.set()
         await first_hook
-        await second_hook
-        assert [component.text for component in second.get_result().chain] == [
-            "今天天气不错"
-        ]
+        assert not second.sent and not third.sent
+        release_second_model.set()
+        await asyncio.wait_for(second_first_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert third.sent == [], "后续回复应等当前轮次的余段发完"
 
-        await second.send(second.get_result())
-        await plugin.after_message_sent(second)  # type: ignore[arg-type]
-        assert [name for name, _ in send_order] == [
-            "first",
-            "first",
-            "second",
-            "second",
+        release_second_first.set()
+        await third_reply
+        assert send_order == [
+            (first, "今天天气不错"),
+            (first, "我们出去玩吧"),
+            (second, "今天天气不错"),
+            (second, "我们出去玩吧"),
+            (third, "今天天气不错"),
+            (third, "我们出去玩吧"),
         ]
     finally:
         release_follow_up.set()
+        release_second_model.set()
+        release_second_first.set()
         if first_hook is not None:
             await first_hook
-        if second_hook is not None:
-            await second_hook
+        if second_reply is not None:
+            await second_reply
+        if third_reply is not None:
+            await third_reply
         await plugin.terminate()
 
 
