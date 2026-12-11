@@ -28,6 +28,9 @@ from ..settings import SegmentationSettings
 
 STREAMING_WRAPPED_KEY = "smart_segmentation_streaming_wrapped"
 STREAMING_SEGMENT_CHAIN_TYPE = "smart_segmentation_stream_segment"
+_BREAK_SEGMENT_PLATFORMS = frozenset(
+    {"telegram", "qq_official", "lark", "wecom_ai_bot"}
+)
 
 # At / Reply 自身没有正文：单独成条就是一条只有 @ 或只有引用、没有内容的消息。
 _DECORATION_COMPONENTS = (At, Reply)
@@ -336,6 +339,18 @@ async def stream_realtime_segments(
             await stream.aclose()
 
 
+async def _append_segment_breaks(
+    stream: AsyncGenerator[MessageChain, None],
+) -> AsyncGenerator[MessageChain, None]:
+    try:
+        async for chain in stream:
+            yield chain
+            if chain.type == STREAMING_SEGMENT_CHAIN_TYPE:
+                yield MessageChain(type="break")
+    finally:
+        await stream.aclose()
+
+
 def decorate_streaming_result(
     event: AstrMessageEvent,
     result: MessageEventResult,
@@ -354,6 +369,9 @@ def decorate_streaming_result(
     # （aiocqhttp 默认如此）：本插件实时分段的边界到不了用户，只多一层缓冲延迟。
     if not event.platform_meta.support_streaming_message:
         return
+    if event.get_platform_name() == "dingtalk":
+        # 宿主会先缓冲钉钉流，再整条发送。
+        return
     if event.get_extra(STREAMING_WRAPPED_KEY, False):
         return
 
@@ -361,12 +379,15 @@ def decorate_streaming_result(
     if stream is None:
         return
 
-    result.async_stream = stream_realtime_segments(
+    stream = stream_realtime_segments(
         stream,
         settings,
         wait_for_session_idle=wait_for_session_idle,
         queue_session_turn=queue_session_turn,
         finish_session_turn=finish_session_turn,
     )
+    if event.get_platform_name() in _BREAK_SEGMENT_PLATFORMS:
+        stream = _append_segment_breaks(stream)
+    result.async_stream = stream
     event.set_extra(STREAMING_WRAPPED_KEY, True)
     logger.info("智能分段已接管流式输出，将按实时断句分段发送")

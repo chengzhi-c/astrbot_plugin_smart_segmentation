@@ -39,6 +39,7 @@ SENT_TEXTS_EXTRA_KEY = "_send_message_to_user_current_session_plain_texts"
 class SessionTurn:
     session: str
     ready: asyncio.Future[None]
+    event: Any
     previous: SessionTurn | None = None
 
 
@@ -129,18 +130,62 @@ class FollowUpDispatcher:
 
     def begin_session_turn(self, event: Any, session: str) -> SessionTurn:
         previous = self._session_turns.get(session)
+        loop = asyncio.get_running_loop()
         turn = SessionTurn(
             session=session,
-            ready=asyncio.get_running_loop().create_future(),
+            ready=loop.create_future(),
+            event=event,
             previous=previous,
         )
         self._session_turns[session] = turn
         event.set_extra(_SESSION_TURN_EXTRA_KEY, turn)
+        task = asyncio.current_task()
+        if task is not None:
+            task.add_done_callback(lambda _: self._finish_pipeline(turn))
+        else:
+            self._finish_pipeline(turn)
         return turn
 
     async def wait_for_session_turn(self, turn: SessionTurn) -> None:
-        if turn.previous is not None:
-            await asyncio.shield(turn.previous.ready)
+        previous = turn.previous
+        while previous is not None:
+            if not previous.ready.done():
+                event = previous.event
+                pending_id = self.pending_id_of(event)
+                pending = self._pending.get(pending_id)
+                applied = event.get_extra(_APPLIED_EXTRA_KEY, None)
+                result = event.get_result()
+                if (
+                    pending is not None
+                    and applied is not None
+                    and not (
+                        pending.first_send_in_progress
+                        or pending.first_send_delivered
+                        or pending.first_send_failed
+                        or pending.first_send_unknown
+                    )
+                    and (
+                        event.is_stopped()
+                        or result is None
+                        or (result is applied and not result.chain)
+                    )
+                ):
+                    self.discard(pending_id)
+                    self.clear_extras(event)
+                    self.finish_session_turn(event, previous)
+                await asyncio.shield(previous.ready)
+            previous = previous.previous
+
+    def _finish_pipeline(self, turn: SessionTurn) -> None:
+        if turn.ready.done():
+            return
+        pending_id = self.pending_id_of(turn.event)
+        if pending_id:
+            orphan_task = self.flush_stale(pending_id)
+            self.clear_extras(turn.event)
+            if orphan_task is not None or turn.ready.done():
+                return
+        self.finish_session_turn(turn.event, turn)
 
     async def queue_session_turn(self, event: Any, session: str) -> SessionTurn:
         turn = self.begin_session_turn(event, session)
@@ -169,7 +214,13 @@ class FollowUpDispatcher:
         if not turn.ready.done():
             turn.ready.set_result(None)
         if self._session_turns.get(turn.session) is turn:
-            self._session_turns.pop(turn.session)
+            previous = turn.previous
+            while previous is not None and previous.ready.done():
+                previous = previous.previous
+            if previous is None:
+                self._session_turns.pop(turn.session)
+            else:
+                self._session_turns[turn.session] = previous
 
     # --- event bookkeeping (de-dupe + pending handoff) ---
 
@@ -360,18 +411,22 @@ class FollowUpDispatcher:
             self.discard(key)
             self._deliver_orphan(item)
 
-    def flush_stale(self, pending_id: str) -> None:
+    def flush_stale(self, pending_id: str) -> asyncio.Task[None] | None:
         """同一事件进入下一轮时，按首段送达状态处理旧记录。"""
         pending = self.discard(pending_id)
         if pending is not None:
-            self._deliver_orphan(pending)
+            return self._deliver_orphan(pending)
+        return None
 
-    def _deliver_orphan(self, pending: PendingFollowUp) -> None:
+    def _deliver_orphan(
+        self,
+        pending: PendingFollowUp,
+    ) -> asyncio.Task[None] | None:
         if self._stopping or not (
             pending.first_send_delivered or pending.first_send_failed
         ):
             self.finish_session_turn(pending.event, pending.session_turn)
-            return
+            return None
         start_index = 1 if pending.first_send_delivered else 0
         logger.warning(
             "智能分段:上一轮 %s 段未及时发出，已合并补发剩余内容",
@@ -386,6 +441,7 @@ class FollowUpDispatcher:
         task.add_done_callback(
             lambda _: self.finish_session_turn(pending.event, pending.session_turn)
         )
+        return task
 
     async def _run_orphan(
         self,

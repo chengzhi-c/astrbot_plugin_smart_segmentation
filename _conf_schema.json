@@ -116,7 +116,7 @@
   "streaming_compat_enabled": {
     "type": "bool",
     "description": "启用流式兼容模式",
-    "hint": "开启后，AstrBot 流式输出会按标点、换行和长度实时拆段。平台声明支持流式消息时由插件接管，按切分边界交给平台发送；平台声明不支持时按原有方式发送。",
+    "hint": "开启后，AstrBot 流式输出会按标点、换行和长度实时拆段。Telegram、QQ 官方和飞书按段发送，WebChat 追加到同一条消息；企业微信智能机器人普通回调模式按段，长连接和仅 Webhook 模式沿用宿主处理；钉钉沿用宿主整条发送。",
     "default": false
   },
   "streaming_min_chars": {

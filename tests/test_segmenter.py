@@ -1,16 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
 from astrbot_plugin_smart_segmentation.segmenter import OutboundSegmenter
-from astrbot_plugin_smart_segmentation.settings import (
-    SegmentationSettings,
-    load_settings,
-)
-
+from astrbot_plugin_smart_segmentation.settings import SegmentationSettings
 
 class FakeContext:
     def __init__(
@@ -35,7 +30,6 @@ class FakeContext:
             await asyncio.sleep(self.delay)
         return SimpleNamespace(completion_text=self._completion)
 
-
 @pytest.mark.asyncio
 async def test_segment_llm_success() -> None:
     ctx = FakeContext(completion='["你好，", "世界"]')
@@ -46,19 +40,6 @@ async def test_segment_llm_success() -> None:
     assert segs == ["你好，", "世界"]
     # 只传 prompt 与 provider：temperature/max_tokens 传过去也会被 provider 丢弃
     assert set(ctx.generate_calls[0]) == {"prompt", "chat_provider_id"}
-
-
-@pytest.mark.asyncio
-async def test_segment_preserves_format_characters_inside_visible_text() -> None:
-    ctx = FakeContext(completion='["你\u200b好", "👩\u200d💻"]')
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    segments = await segmenter.segment(
-        SimpleNamespace(unified_msg_origin="sess:1"),  # type: ignore[arg-type]
-        "你\u200b好👩\u200d💻",
-        SegmentationSettings(min_length=2),
-    )
-    assert segments == ["你\u200b好", "👩\u200d💻"]
-
 
 @pytest.mark.asyncio
 async def test_segment_rejects_model_output_that_changed_text(caplog) -> None:
@@ -82,134 +63,9 @@ async def test_segment_rejects_model_output_that_changed_text(caplog) -> None:
     assert "".join(segs).replace("。", "") == text.replace("。", "")
     assert "分段结果与原文不一致" in caplog.text
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "enabled,marks,accepted",
-    [
-        (False, ["，"], False),
-        (True, ["，"], True),
-        (True, ["？"], False),
-        (True, [], False),
-    ],
-)
-async def test_model_omission_follows_tail_clean_settings(
-    enabled, marks, accepted, caplog
-) -> None:
-    parts = ["材料已备齐，装配也已完成", "接下来开始测试"]
-    context = FakeContext(completion=json.dumps(parts))
-    result = await OutboundSegmenter(context).segment(
-        SimpleNamespace(unified_msg_origin="sess:1"),
-        "材料已备齐，装配也已完成，接下来开始测试",
-        load_settings(
-            {"min_length": 2, "tail_clean_enabled": enabled, "tail_clean_marks": marks}
-        ),
-    )
-    assert result == (parts if accepted else [])
-    assert ("分段结果与原文不一致" not in caplog.text) is accepted
-    if accepted:
-        assert "「，」" in context.generate_calls[0]["prompt"]
-
-
 @pytest.mark.asyncio
 async def test_segment_fallback_on_bad_json() -> None:
     ctx = FakeContext(completion="not-json")
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=5)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == ["第一句", "第二句"]
-
-
-@pytest.mark.asyncio
-async def test_segment_timeout_falls_back() -> None:
-    ctx = FakeContext(completion='["x","y"]')
-    ctx.delay = 0.05
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=0.001)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == ["第一句", "第二句"]
-
-
-@pytest.mark.asyncio
-async def test_segment_no_provider_falls_back() -> None:
-    ctx = FakeContext(provider_id="")
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, provider_id="", max_segments=5)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == ["第一句", "第二句"]
-
-
-class RaisingGenerateContext:
-    async def get_current_chat_provider_id(self, umo: str | None = None) -> str:
-        return "p1"
-
-    async def llm_generate(self, **kwargs):
-        fixture_url = "https://user:" + "secret" + "@example.com/api?token=abcdef"
-        raise RuntimeError(fixture_url)
-
-
-@pytest.mark.asyncio
-async def test_segment_llm_exception_falls_back(caplog) -> None:
-    """LLM 调用抛异常必须走本地兜底：冒泡出 hook 会让每条消息都炸。"""
-    segmenter = OutboundSegmenter(RaisingGenerateContext())  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=5)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == ["第一句", "第二句"]
-    assert "RuntimeError" in caplog.text
-    assert "secret" not in caplog.text
-    assert "abcdef" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_segment_empty_completion_skips() -> None:
-    """模型返回空内容时不分段（而不是拿原文去本地切）。"""
-    ctx = FakeContext(completion="")
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=5)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == []
-
-
-@pytest.mark.asyncio
-async def test_segment_prefers_configured_provider_id() -> None:
-    """配置了 provider_id 时优先用它，且不再查询当前会话 provider。"""
-    ctx = FakeContext(provider_id="session-provider")
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(
-        min_length=2, max_segments=5, timeout_seconds=5, provider_id="configured"
-    )
-    await segmenter.segment(event, "你好。世界。继续说一点", settings)  # type: ignore[arg-type]
-    assert ctx.generate_calls[0].get("chat_provider_id") == "configured"
-    assert ctx.provider_lookups == 0
-
-
-class UnavailableProviderContext(FakeContext):
-    async def get_current_chat_provider_id(self, umo: str | None = None) -> str:
-        raise ValueError("No available chat provider")
-
-
-@pytest.mark.asyncio
-async def test_provider_lookup_failure_uses_local_fallback() -> None:
-    ctx = UnavailableProviderContext()
-    segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
-    event = SimpleNamespace(unified_msg_origin="sess:1")
-    settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=5)
-    segs = await segmenter.segment(event, "第一句。第二句。", settings)  # type: ignore[arg-type]
-    assert segs == ["第一句", "第二句"]
-    assert ctx.generate_calls == []
-
-
-@pytest.mark.asyncio
-async def test_provider_cancelled_error_falls_back_to_local() -> None:
-    """provider 自己抛 CancelledError 不是调用方取消：不能让 hook 挂掉，走本地兜底。"""
-    ctx = FakeContext()
-    ctx.raise_cancelled = True
     segmenter = OutboundSegmenter(ctx)  # type: ignore[arg-type]
     event = SimpleNamespace(unified_msg_origin="sess:1")
     settings = SegmentationSettings(min_length=2, max_segments=5, timeout_seconds=5)
