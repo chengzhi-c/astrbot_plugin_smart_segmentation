@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+import unicodedata
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 from astrbot.api import logger
@@ -15,11 +16,16 @@ from ..errors import brief_exception
 from ..segmentation import (
     _FENCE_RE,
     _INLINE_CODE_OPEN_TAIL_RE,
-    _URL_RE,
+    _TABLE_RE,
     STRONG_BOUNDARY_MARKS,
     WEAK_BOUNDARY_MARKS,
+    _mark_entries,
+    _protected_tail_prefix,
     _shift_boundary_off_grapheme,
+    _tail_mark_start,
     _ThinkingFilter,
+    _url_spans,
+    clean_segment_head,
     clean_segment_tail,
     has_visible_text,
     mask_uncuttable_spans,
@@ -29,8 +35,20 @@ from ..settings import SegmentationSettings
 STREAMING_WRAPPED_KEY = "smart_segmentation_streaming_wrapped"
 STREAMING_SEGMENT_CHAIN_TYPE = "smart_segmentation_stream_segment"
 _BREAK_SEGMENT_PLATFORMS = frozenset(
-    {"telegram", "qq_official", "lark", "wecom_ai_bot"}
+    {"telegram", "qq_official", "qq_official_webhook", "lark"}
 )
+_NUMERIC_TAIL_MARKS = ".,:："
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Mn", "Me"})
+_CLOSING_BOUNDARY_MARKS = "”’」』）】》〉〕］｝)]}"
+
+
+def _content_length(text: str) -> int:
+    return sum(
+        1
+        for char in text.strip()
+        if char not in "\r\n"
+        and unicodedata.category(char) not in _INVISIBLE_CATEGORIES
+    )
 
 # At / Reply 自身没有正文：单独成条就是一条只有 @ 或只有引用、没有内容的消息。
 _DECORATION_COMPONENTS = (At, Reply)
@@ -78,10 +96,12 @@ def find_stream_boundary(
             run_end += 1
         if run_end > max_chars:
             break
-        # min_chars 按内容字符计：长换行 run 不能把原始长度垫过闸门，否则会
-        # 产出只有两三个内容字符的碎消息。空白行留给后续正文，保留段间换行。
-        line_head = text[:run_end].strip()
-        if len(line_head) >= min_chars:
+        # 长换行 run 不能把原始长度垫过闸门，否则会产出只有两三个内容字符的
+        # 碎消息。纯不可见前缀仍按旧规则切成独立片段，再由 pop 丢弃。
+        prefix = text[:run_end]
+        if _content_length(prefix) >= min_chars or (
+            not has_visible_text(prefix) and len(prefix.strip()) >= min_chars
+        ):
             return run_end
         search_from = run_end
 
@@ -89,19 +109,26 @@ def find_stream_boundary(
         # 强句读符同样受 max_chars 约束：只查下界会让超长句子整段穿过，
         # 且分段结果随 provider 的 chunk 大小漂移（同一文本切法不同）。
         # min_chars 按内容字符计：段首空白不能把长度垫过闸门。
-        if (
-            window[index] in STRONG_BOUNDARY_MARKS
-            and len(text[: index + 1].strip()) >= min_chars
-        ):
-            return index + 1
+        if window[index] in STRONG_BOUNDARY_MARKS:
+            boundary = _shift_boundary_off_grapheme(text, index + 1)
+            if boundary:
+                while (
+                    boundary < max_chars
+                    and boundary < len(text)
+                    and text[boundary] in _CLOSING_BOUNDARY_MARKS
+                ):
+                    boundary += 1
+                if _content_length(text[:boundary]) >= min_chars:
+                    return boundary
 
     if len(text) >= max_chars:
         split_at = max(window.rfind(mark) for mark in WEAK_BOUNDARY_MARKS)
         # 内容长度达标时 split_at 必然 >= min_chars-1，只需判内容
-        if len(text[: split_at + 1].strip()) >= min_chars:
-            return split_at + 1
+        boundary = _shift_boundary_off_grapheme(text, split_at + 1)
+        if boundary and _content_length(text[:boundary]) >= min_chars:
+            return boundary
         for start, end in spans:
-            if start < max_chars <= end and len(text[:start].strip()) >= min_chars:
+            if start < max_chars <= end and _content_length(text[:start]) >= min_chars:
                 return start
         if pending_fence and len(text) == len(head):
             return None
@@ -166,16 +193,52 @@ def _make_flush_chain(
     return make_stream_segment_chain(text, prefix) if has_visible_text(text) else None
 
 
+def _compact_protected_context(context: str) -> str:
+    """Keep only the suffix shapes needed to recognize continued atoms."""
+    if "\n" in context and (fence := _FENCE_RE.match(context)):
+        current_line = context.rsplit("\n", 1)[-1]
+        marker = re.escape(fence.group("fence")[0])
+        if not re.fullmatch(rf" {{0,3}}(?:{marker}+[ \t]*\r?)?", current_line):
+            current_line = "x"
+        return fence.group("fence") + "\n" + current_line
+    if not any(char in context for char in "`["):
+        url_spans = _url_spans(context)
+        if len(url_spans) == 1 and url_spans[0] == (0, len(context)):
+            # Preserve unmatched opening parentheses so later closers stay part of the URL.
+            open_balance = context.count("(") - context.count(")")
+            return context.split("://", 1)[0] + "://x" + "(" * max(0, open_balance)
+    if inline := _INLINE_CODE_OPEN_TAIL_RE.fullmatch(context):
+        ticks = inline.group("fence")
+        body = context[len(ticks) :]
+        return ticks + "x" + body[len(body.rstrip("`")) :]
+    if _TABLE_RE.match(context) and ("\n" in context or len(context) > 32):
+        last_line = context.rsplit("\n", 1)[-1]
+        marker = "|x|" if last_line.rstrip().endswith("|") else "|x"
+        return ("|x|\n" + marker) if "\n" in context else marker
+    return context
+
+
+def _advance_protected_context(context: str, text: str) -> tuple[bool, str]:
+    """Return whether ``text`` starts inside an open atom and the next suffix."""
+    combined = context + text
+    boundary = len(context)
+    spans = mask_uncuttable_spans(combined, open_tails=True)
+    starts_inside = any(start < boundary < end for start, end in spans)
+    suffix = (
+        combined[spans[-1][0] :]
+        if spans and spans[-1][1] == len(combined)
+        else ""
+    )
+    return starts_inside, _compact_protected_context(suffix)
+
+
 async def stream_realtime_segments(
     stream: AsyncGenerator[MessageChain, None],
     settings: SegmentationSettings,
-    *,
-    wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
-    queue_session_turn: Callable[[], Awaitable[Any]] | None = None,
-    finish_session_turn: Callable[[Any], None] | None = None,
 ) -> AsyncGenerator[MessageChain, None]:
     buffer = ""
     tail_context = ""
+    head_context = ""
     decorations: list[Any] = []
     thinking_filter = _ThinkingFilter()
 
@@ -184,40 +247,42 @@ async def stream_realtime_segments(
         decorations.clear()
         return carried
 
-    def clean_tail(text: str, *, final: bool = False) -> str:
+    def clean_tail(
+        text: str, *, final: bool = False, next_text: str | None = None
+    ) -> str:
         nonlocal tail_context
         combined = tail_context + text
         spans = mask_uncuttable_spans(combined, open_tails=True)
-        protected_prefix = max((end - len(tail_context) for _, end in spans), default=0)
+        protected_prefix = max(
+            0,
+            _protected_tail_prefix(combined, spans, settings.tail_clean_marks)
+            - len(tail_context),
+        )
         # 长代码或 URL 被强制截断后，下一段仍属于同一受保护单元。
         tail_context = (
             combined[spans[-1][0] :] if spans and spans[-1][1] == len(combined) else ""
         )
         # 已发送内容只保留后续边界识别需要的部分，避免长行被逐段重复扫描。
-        if "\n" in tail_context and (fence := _FENCE_RE.match(tail_context)):
-            current_line = tail_context.rsplit("\n", 1)[-1]
-            marker = re.escape(fence.group("fence")[0])
-            if not re.fullmatch(rf" {{0,3}}(?:{marker}+[ \t]*\r?)?", current_line):
-                current_line = "x"
-            tail_context = fence.group("fence") + "\n" + current_line
-        elif _URL_RE.fullmatch(tail_context) and not any(
-            char in tail_context for char in "`["
+        tail_context = _compact_protected_context(tail_context)
+        # 数字后的标点只有在后继仍是数字时才是小数/千分位/时间的一部分。
+        if (
+            not final
+            and len(text) >= 2
+            and text[-2].isdigit()
+            and text[-1] in _NUMERIC_TAIL_MARKS
+            and (not next_text or next_text[0].isdigit())
         ):
-            # 反引号和方括号可能与下一块组成代码或链接，不能一并压掉。
-            tail_context = tail_context.split("://", 1)[0] + "://x"
-        elif "\n" not in tail_context and (
-            inline := _INLINE_CODE_OPEN_TAIL_RE.fullmatch(tail_context)
-        ):
-            ticks = inline.group("fence")
-            body = tail_context[len(ticks) :]
-            # 正文已发出；仅保留开标记及可能跨块到达的闭标记。
-            tail_context = ticks + "x" + body[len(body.rstrip("`")) :]
-        # 下一块尚未到达时，数字后的逗号可能是千位分隔符。
-        if not final and len(text) >= 2 and text[-2].isdigit() and text[-1] in ".,":
             return text
         # 长度硬切处的点号可能是小数点，只清理自然断句和最终收尾。
         if final or (
-            text and text[-1] in STRONG_BOUNDARY_MARKS + WEAK_BOUNDARY_MARKS + "\n"
+            text
+            and (
+                text[-1] in STRONG_BOUNDARY_MARKS + WEAK_BOUNDARY_MARKS + "\n"
+                or _tail_mark_start(
+                    text, len(text), _mark_entries(settings.tail_clean_marks)
+                )
+                != len(text)
+            )
         ):
             return clean_segment_tail(
                 text, settings.tail_clean_marks, protected_prefix=protected_prefix
@@ -225,17 +290,22 @@ async def stream_realtime_segments(
         return text
 
     def flush() -> MessageChain | None:
-        nonlocal buffer, tail_context
+        nonlocal buffer, tail_context, head_context
         pending, buffer = buffer, ""
+        if settings.head_clean_enabled:
+            starts_inside, _ = _advance_protected_context(head_context, pending)
+            if not starts_inside:
+                pending = clean_segment_head(pending, settings.head_clean_marks)
         if settings.tail_clean_enabled:
             pending = clean_tail(pending, final=True)
         tail_context = ""
+        head_context = ""
         if not has_visible_text(pending):
             return None
         return _make_flush_chain(pending, take_decorations())
 
     def add_text(text: str) -> list[str]:
-        nonlocal buffer
+        nonlocal buffer, head_context
         if not text:
             return []
         buffer += text
@@ -251,30 +321,50 @@ async def stream_realtime_segments(
         ):
             # 刚好到上限时，下一块仍可能接组合符、肤色或 ZWJ；等后继再确认切点。
             buffer = segments.pop()
-        if settings.tail_clean_enabled:
-            # 块尾符号需要下一块或 EOF 才能区分数字延续与真正收尾。
-            if (
-                segments
-                and not buffer
-                and segments[-1][-1] in settings.tail_clean_marks
-                and (
-                    segments[-1][-1] in ".,:："
-                    or segments[-1][-1]
-                    not in STRONG_BOUNDARY_MARKS + WEAK_BOUNDARY_MARKS
+        if segments and not buffer and segments[-1].endswith("\n"):
+            # 换行 run 可能跨块继续到达，等后继确认段尾换行数量。
+            buffer = segments.pop()
+        if (
+            settings.tail_clean_enabled
+            and segments
+            and not buffer
+            and _tail_mark_start(
+                segments[-1],
+                len(segments[-1]),
+                _mark_entries(settings.tail_clean_marks),
+            )
+            != len(segments[-1])
+        ):
+            # 块尾符号需要下一块或 EOF 才能区分数字延续、闭合引号与真正收尾。
+            buffer = segments.pop()
+        protected_heads: list[bool] = []
+        if settings.head_clean_enabled:
+            for segment in segments:
+                starts_inside, head_context = _advance_protected_context(
+                    head_context, segment
                 )
-            ):
-                buffer = segments.pop()
-            segments = [clean_tail(segment) for segment in segments]
-            segments = [segment for segment in segments if has_visible_text(segment)]
+                protected_heads.append(starts_inside)
+            segments = [
+                segment
+                if protected_heads[index]
+                else clean_segment_head(segment, settings.head_clean_marks)
+                for index, segment in enumerate(segments)
+            ]
+        if settings.tail_clean_enabled:
+            segments = [
+                clean_tail(
+                    segment,
+                    next_text=(
+                        segments[index + 1] if index + 1 < len(segments) else buffer
+                    )
+                    or None,
+                )
+                for index, segment in enumerate(segments)
+            ]
+        segments = [segment for segment in segments if has_visible_text(segment)]
         return segments
 
-    session_turn = None
     try:
-        session_turn = (
-            await queue_session_turn() if queue_session_turn is not None else None
-        )
-        if wait_for_session_idle is not None:
-            await wait_for_session_idle()
         async for chain in stream:
             # 带 type 的链（break / audio_chunk / reasoning / tool_call 等）承载业务
             # 语义（如 webchat 的音频播放、对话分段），不能拆也不能丢：先把待发
@@ -332,11 +422,7 @@ async def stream_realtime_segments(
             yield flushed
         raise
     finally:
-        try:
-            if session_turn is not None and finish_session_turn is not None:
-                finish_session_turn(session_turn)
-        finally:
-            await stream.aclose()
+        await stream.aclose()
 
 
 async def _append_segment_breaks(
@@ -355,10 +441,6 @@ def decorate_streaming_result(
     event: AstrMessageEvent,
     result: MessageEventResult,
     settings: SegmentationSettings,
-    *,
-    wait_for_session_idle: Callable[[], Awaitable[None]] | None = None,
-    queue_session_turn: Callable[[], Awaitable[Any]] | None = None,
-    finish_session_turn: Callable[[Any], None] | None = None,
 ) -> None:
     if not settings.streaming_compat_enabled:
         return
@@ -379,13 +461,7 @@ def decorate_streaming_result(
     if stream is None:
         return
 
-    stream = stream_realtime_segments(
-        stream,
-        settings,
-        wait_for_session_idle=wait_for_session_idle,
-        queue_session_turn=queue_session_turn,
-        finish_session_turn=finish_session_turn,
-    )
+    stream = stream_realtime_segments(stream, settings)
     if event.get_platform_name() in _BREAK_SEGMENT_PLATFORMS:
         stream = _append_segment_breaks(stream)
     result.async_stream = stream

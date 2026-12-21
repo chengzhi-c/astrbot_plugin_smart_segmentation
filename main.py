@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star
 
 from .bounds import STREAMING_SYNC_INTERVAL_SECONDS
@@ -23,7 +23,7 @@ from .segmentation import (
     clean_segment_head,
     clean_segment_tail,
     has_visible_text,
-    split_oversized_segments,
+    split_and_clean_segments,
 )
 from .segmenter import OutboundSegmenter
 from .settings import SegmentationSettings, load_settings
@@ -105,11 +105,6 @@ class SmartSegmentationPlugin(Star):
             self._streaming = StreamingPatchManager(
                 owner_token=self._instance_token,
                 get_settings=self._get_settings,
-                wait_for_session_idle=self._follow_ups.wait_for_session_idle,
-                queue_session_turn=lambda event: self._follow_ups.queue_session_turn(
-                    event, event.unified_msg_origin
-                ),
-                finish_session_turn=self._follow_ups.finish_session_turn,
             )
         return self._streaming
 
@@ -137,6 +132,8 @@ class SmartSegmentationPlugin(Star):
 
         result = event.get_result()
         if self._follow_ups.is_result_applied(event, result):
+            # 热重载后重构同一事件时，先接管旧实例遗留的待补发记录。
+            self._follow_ups.adopt_pending(event)
             logger.debug("智能分段跳过：当前发送结果已经处理过")
             return
 
@@ -224,34 +221,32 @@ class SmartSegmentationPlugin(Star):
             # 停止中不要再打一次分段模型：既浪费额度，也会拖住卸载。
             apply_outbound_text(clean=False)
             return
-        session_turn = self._follow_ups.begin_session_turn(
-            event, event.unified_msg_origin
-        )
-        try:
-            segments = await self._segmenter.segment(event, outbound_text, settings)
-            await self._follow_ups.wait_for_session_turn(session_turn)
-            await self._follow_ups.wait_for_session_idle(event.unified_msg_origin)
-        except BaseException:
-            self._follow_ups.finish_session_turn(event, session_turn)
-            raise
+        segments = await self._segmenter.segment(event, outbound_text, settings)
         if self._stopping or self._get_settings() is None:
             # 停止或禁用可能落在模型调用期间；此时换链会让后续段被丢弃。
             logger.debug("智能分段跳过：插件已停止或禁用")
             apply_outbound_text(clean=False)
-            self._follow_ups.finish_session_turn(event, session_turn)
             return
         if not segments:
             apply_outbound_text()
-            self._follow_ups.finish_session_turn(event, session_turn)
             return
 
         # 内容校验完成后再清理，否则删掉逗号会被判为模型改写而退回本地分段。
         segments = [clean_text(segment) for segment in segments]
 
-        # 长度截断可能位于小数、代码或 URL 中间，必须在校验和首尾清理之后做。
+        # 长度截断可能位于小数、代码或 URL 中间，必须在校验和首尾清理之后做；
+        # 新切出来的边界再清理一次，切点落在数字/代码/链接内时保留原字符。
         segments = [
             segment
-            for segment in split_oversized_segments(segments)
+            for segment in split_and_clean_segments(
+                segments,
+                head_clean_marks=(
+                    settings.head_clean_marks if settings.head_clean_enabled else ""
+                ),
+                tail_clean_marks=(
+                    settings.tail_clean_marks if settings.tail_clean_enabled else ""
+                ),
+            )
             if has_visible_text(segment)
         ]
         sent_texts = self._host_already_sent_texts(event)
@@ -261,21 +256,21 @@ class SmartSegmentationPlugin(Star):
         ):
             segments.pop(0)
         if not segments:
-            self._follow_ups.finish_session_turn(event, session_turn)
             result.chain.clear()
             return
         first_segment = segments[0]
         # 先换链再登记是刻意顺序：登记成功但换链失败会造成补发 + 原链全文
         # 重复发送，比当前的失败模式（补发缺失）更差。
         if not replace_plain_text_chain(result, first_segment):
-            self._follow_ups.finish_session_turn(event, session_turn)
             return
 
         pending_id = self._follow_ups.register(
             event=event,
             segments=segments,
             settings=settings,
-            session_turn=session_turn,
+            prefix=tuple(
+                component for component in result.chain if isinstance(component, At)
+            ),
         )
         self._follow_ups.mark_pending(event, pending_id, result)
         self._follow_ups.track_first_send(event)
@@ -313,35 +308,33 @@ class SmartSegmentationPlugin(Star):
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent) -> None:
-        session_turn = self._follow_ups.session_turn_of(event)
-        try:
-            settings = self._get_settings()
-            pending_id = self._follow_ups.pending_id_of(event)
-            if settings is None or self._stopping:
-                if pending_id:
-                    self._follow_ups.discard(pending_id)
-                self._follow_ups.clear_extras(event)
-                return
-
-            if not pending_id:
-                self._follow_ups.clear_extras(event)
-                return
-
-            pending = self._follow_ups.pop(pending_id)
+        settings = self._get_settings()
+        pending_id = self._follow_ups.pending_id_of(event)
+        if settings is None or self._stopping:
+            if pending_id:
+                self._follow_ups.discard(pending_id)
             self._follow_ups.clear_extras(event)
-            if pending is None or not pending.segments:
-                return
-            if not pending.first_send_delivered and not pending.first_send_failed:
-                return
+            return
 
-            task = self._follow_ups.schedule(
-                pending,
-                start_index=1 if pending.first_send_delivered else 0,
-            )
-            if task is not None:
-                await task
-        finally:
-            self._follow_ups.finish_session_turn(event, session_turn)
+        if not pending_id:
+            self._follow_ups.clear_extras(event)
+            return
+
+        # 首段发出后、交接钩子运行前发生热重载：旧实例已清空记录，从事件接管。
+        self._follow_ups.adopt_pending(event)
+        pending = self._follow_ups.pop(pending_id)
+        self._follow_ups.clear_extras(event)
+        if pending is None or not pending.segments:
+            return
+        if not pending.first_send_delivered and not pending.first_send_failed:
+            return
+
+        task = self._follow_ups.schedule(
+            pending,
+            start_index=1 if pending.first_send_delivered else 0,
+        )
+        if task is not None:
+            await task
 
     async def terminate(self) -> None:
         self._stopping = True

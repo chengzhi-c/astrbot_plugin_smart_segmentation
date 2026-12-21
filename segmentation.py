@@ -16,15 +16,17 @@ from .bounds import (
     MAX_SEGMENT_CHARS,
 )
 
-# 标签的属性段必须限字符集与长度：[^>]* 能一路吃到下一个 ">"（跨行、跨整段
-# 正文），把可见内容当属性删掉。
-# 属性只收窄到「不会出现在正文散文里」的字符集：放开后正文里的
-# 「格式是 <think 然后写推理 > 结束」这类写法会被当成标签，把中间的真实内容删掉。
-# 代价是属性含中文/换行等字符的 think 标签识别不了（开标签与推理原文会留在正文里），
-# 这里宁可漏标签也不删可见内容。
-_THINK_ATTR = r"[A-Za-z0-9_=:\"'/. -]{0,64}"
+# 属性必须是 name=value 的语法：<think about this> 是普通英文句子，不能吞掉后文。
+# 名称、值长度都设上限，避免把整段正文当属性扫描。
+_THINK_ATTR_NAME = r"[A-Za-z_:][A-Za-z0-9_.:-]*"
+_THINK_ATTR_VALUE = (
+    r'"[^"<>\n]{0,200}"|\'[^\'<>\n]{0,200}\'|[^\s"\'=<>`]{1,200}'
+)
+_THINK_ATTRS = (
+    rf"(?:[ \t]+{_THINK_ATTR_NAME}[ \t]*=[ \t]*(?:{_THINK_ATTR_VALUE})){{0,8}}"
+)
 _THINKING_TAG_RE = re.compile(
-    rf"<(?P<close>/)?(?P<name>think(?:ing)?)(?=[ \t>]){_THINK_ATTR}[ \t]*>",
+    rf"<(?P<close>/)?(?P<name>think(?:ing)?){_THINK_ATTRS}[ \t]*(?P<selfclose>/)?>",
     flags=re.IGNORECASE,
 )
 _BLOCK_END_RE = re.compile(
@@ -34,6 +36,9 @@ _BLOCK_END_RE = re.compile(
 _SETEXT_UNDERLINE_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*\r?")
 _CONTAINER_START_RE = re.compile(
     r" {0,3}(?:>|[-+*](?:[ \t]+|$)|(?P<number>[0-9]{1,9})[.)](?:[ \t]+|$))"
+)
+_CONTAINER_CODE_INDENT_RE = re.compile(
+    r" {0,3}(?:(?:>|[-+*]|[0-9]{1,9}[.)])[ \t]+)+(?: {4}|\t)"
 )
 _MARKDOWN_BLOCKS = MarkdownIt("commonmark").disable("inline")
 
@@ -106,6 +111,7 @@ class _ThinkingFilter:
         self.indented_line = False
         self.marker_at_line_start = False
         self.closing_fence = False
+        self.code_syntax_seen = False
 
     def _release_inline(self, output: list[str], *, literal: bool) -> None:
         if self.inline_pending is None:
@@ -190,6 +196,8 @@ class _ThinkingFilter:
         for char in text:
             if self.depth:
                 continue
+            if char in "`~":
+                self.code_syntax_seen = True
             block_end = False
             if char == "\n":
                 block_end, paragraph = _root_line_state(
@@ -297,8 +305,30 @@ class _ThinkingFilter:
             return
 
         closing = bool(match.group("close"))
+        selfclosing = bool(match.group("selfclose"))
         if self.depth:
-            self.depth += -1 if closing else 1
+            if not selfclosing:
+                self.depth += -1 if closing else 1
+            return
+        if selfclosing:
+            return
+        line = "".join(self.line)
+        if (
+            (self.paragraph is not False or not self.code_syntax_seen)
+            and not (
+                line.startswith(("    ", "\t"))
+                or _CONTAINER_CODE_INDENT_RE.match(line)
+            )
+            and not self.inline_ticks
+            and not self.fence_header
+            and self.fence is None
+            and not self.indented_line
+            and self.inline_pending is None
+        ):
+            # 没有任何代码/围栏上下文时无需重扫整段 Markdown；重复的
+            # </think> 曾在这里退化成 O(n²) 的全文解析。
+            if not closing:
+                self.depth = 1
             return
 
         # 同一行内尚未闭合的反引号仍由待确认缓冲处理，块解析只处理跨行或缩进。
@@ -438,29 +468,133 @@ SENTENCE_BOUNDARY_RE = re.compile(
 )
 
 
+_VARIATION_SELECTORS = frozenset({"\ufe0e", "\ufe0f"})
+_DOTFILE_RE = re.compile(r"\.[\w][\w.\-]*")
+
+
+def _clean_transparent(char: str) -> bool:
+    """Whitespace and non-printing marks that may sit between removable marks."""
+    return char.isspace() or unicodedata.category(char) in {"Cf", "Mn", "Me"}
+
+
+def _mark_entries(marks: Any) -> tuple[str, ...]:
+    entries = getattr(marks, "entries", None)
+    if entries is None:
+        entries = tuple(marks)
+    unique = tuple(dict.fromkeys(entry for entry in entries if entry))
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def _head_mark_end(text: str, index: int, entries: tuple[str, ...]) -> int:
+    for entry in entries:
+        if text.startswith(entry, index):
+            end = index + len(entry)
+            # VS16 belongs to the symbol before it; consume it with the mark.
+            while end < len(text) and text[end] in _VARIATION_SELECTORS:
+                end += 1
+            return end
+    return index
+
+
+def _tail_mark_start(text: str, end: int, entries: tuple[str, ...]) -> int:
+    for entry in entries:
+        start = end - len(entry)
+        if start >= 0 and text.startswith(entry, start):
+            return start
+    trimmed = end
+    while trimmed > 0 and text[trimmed - 1] in _VARIATION_SELECTORS:
+        trimmed -= 1
+    if trimmed != end:
+        for entry in entries:
+            start = trimmed - len(entry)
+            if start >= 0 and text.startswith(entry, start):
+                return start
+    return end
+
+
+def _remove_tail_marks(tail: str, entries: tuple[str, ...]) -> str:
+    kept: list[str] = []
+    index = 0
+    while index < len(tail):
+        char = tail[index]
+        if char.isspace() or unicodedata.category(char) in {"Cf", "Mn", "Me"}:
+            kept.append(char)
+            index += 1
+            continue
+        matched = next(
+            (entry for entry in entries if tail.startswith(entry, index)),
+            None,
+        )
+        if matched is None:
+            kept.append(char)
+            index += 1
+            continue
+        index += len(matched)
+        while index < len(tail) and tail[index] in _VARIATION_SELECTORS:
+            index += 1
+    return "".join(kept)
+
+
+def _protected_tail_prefix(
+    text: str,
+    spans: list[tuple[int, int]],
+    marks: str,
+) -> int:
+    """Last protected offset, allowing a sentence period after a bare URL."""
+    if not spans:
+        return 0
+    start, end = max(spans, key=lambda span: span[1])
+    entries = _mark_entries(marks)
+    trimmed = end
+    while trimmed > start:
+        mark_start = _tail_mark_start(text, trimmed, entries)
+        if mark_start != trimmed:
+            trimmed = mark_start
+            continue
+        if _clean_transparent(text[trimmed - 1]):
+            trimmed -= 1
+            continue
+        break
+    if trimmed == end:
+        return end
+    if text[start:trimmed].rstrip().endswith("|"):
+        # A closed table row followed by punctuation outside the last pipe.
+        return trimmed
+    url_text = text[start:end]
+    if set(text[trimmed:end].strip()) <= {"."} and _url_spans(url_text) == [
+        (0, len(url_text))
+    ]:
+        # "https://example.com/path." at message end: the final full stop is prose.
+        return trimmed
+    return end
+
+
 def has_visible_text(text: str) -> bool:
-    """str.strip() 会保留零宽格式字符，它们单独成段时没有可见正文。"""
-    return any(char.isprintable() and not char.isspace() for char in text)
+    """Combining marks and format characters alone do not make a visible message."""
+    return any(char.isprintable() and not _clean_transparent(char) for char in text)
 
 
 def clean_segment_head(text: str, marks: str = DEFAULT_HEAD_CLEAN_MARKS) -> str:
+    entries = _mark_entries(marks)
     start = 0
-    while start < len(text) and (
-        text[start].isspace() or unicodedata.category(text[start]) == "Cf"
-    ):
+    while start < len(text) and _clean_transparent(text[start]):
         start += 1
     end = start
-    while end < len(text) and (
-        text[end] in marks
-        or text[end].isspace()
-        or unicodedata.category(text[end]) == "Cf"
-    ):
-        # 图片标记、相对路径前缀和小数点属于内容。
-        if text.startswith(("![", "./", "../", ".\\", "..\\"), end) or _NUMBER_RE.match(
-            text, end
+    while end < len(text):
+        if _clean_transparent(text[end]):
+            end += 1
+            continue
+        next_end = _head_mark_end(text, end, entries)
+        if next_end == end:
+            break
+        # 图片标记、相对路径前缀、小数点和 dotfile 属于内容。
+        if (
+            text.startswith(("![", "./", "../", ".\\", "..\\"), end)
+            or _NUMBER_RE.match(text, end)
+            or (text[end] == "." and _DOTFILE_RE.match(text, end))
         ):
             break
-        end += 1
+        end = next_end
     if end == start:
         return text
     protected_start = min(
@@ -481,24 +615,29 @@ def clean_segment_tail(
     *,
     protected_prefix: int | None = None,
 ) -> str:
+    entries = _mark_entries(marks)
     start = len(text)
-    while start and (
-        text[start - 1] in marks
-        or text[start - 1].isspace()
-        or unicodedata.category(text[start - 1]) == "Cf"
-    ):
-        start -= 1
-    if not any(char in marks for char in text[start:]):
+    found = False
+    while start:
+        mark_start = _tail_mark_start(text, start, entries)
+        if mark_start != start:
+            start = mark_start
+            found = True
+            continue
+        if _clean_transparent(text[start - 1]):
+            start -= 1
+            continue
+        break
+    if not found:
         return text
     # 清理不能越过最后一个代码或链接的边界，例如 URL 的分号后紧跟中文逗号。
     if protected_prefix is None:
-        protected_prefix = max(
-            (end for _, end in mask_uncuttable_spans(text, open_tails=True)),
-            default=0,
+        protected_prefix = _protected_tail_prefix(
+            text, mask_uncuttable_spans(text, open_tails=True), marks
         )
     # 流式平台会拼接各段，换行和缩进仍须保留。
     start = max(start, protected_prefix)
-    return text[:start] + "".join(char for char in text[start:] if char not in marks)
+    return text[:start] + _remove_tail_marks(text[start:], entries)
 
 
 def _strip_single_trailing_period(text: str) -> str:
@@ -593,22 +732,48 @@ _MD_LINK_RE = re.compile(
     r"\([^)\s\ue000-\ue001]{0,2048}(?:\s+[^)\n\ue000-\ue001]{0,200})?\)"
 )
 
-# 降级链接扫描的终止符：链接文本里不能有 "]"、换行或占位符；URL 部分到 ")"、
-# 空白或占位符为止（与 _MD_LINK_RE 的字符类一致）。交给正则是因为逐字符循环
-# 扫 8 万字符要几毫秒，C 层扫描没有这个成本。
-# 链接从 "(" 之后到收尾括号之间允许一段标题（CommonMark）：URL 不含空白，
-# 之后可以有 ` "标题"` 或 ` '标题'`，再是 ")"。两支共用同一判定，
-# 否则正则主分支与这两处兜底扫描会对同一个链接给出不同边界。
-# 限长取「无上界」会退化成平方回溯，所以用一个远大于正文的常数；兜底扫描
-# 本来就是给超过 _MD_LINK_RE 限长的链接用的，这里不能比它更窄。
-_LINK_TAIL_RE = re.compile(
-    r"[^)\s\ue000\ue001]{1,20000}(?:\s+[^)\n\ue000\ue001]{0,200})?\)"
-)
+# 长链接降级扫描的链接文本终止符：链接文本里不能有 "]"、换行或占位符。
 _LINK_TEXT_STOP_RE = re.compile(r"[\]\n\ue000\ue001]")
 
 
+def _markdown_link_end(text: str, start: int) -> int | None:
+    """Return the exclusive end of a Markdown link destination, balancing parens."""
+    index = start
+    depth = 0
+    limit = min(len(text), start + 20000)
+    while index < limit:
+        char = text[index]
+        if char in "\r\n\ue000\ue001":
+            return None
+        if char == "\\":
+            index += 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            if depth == 0:
+                return index + 1
+            depth -= 1
+            index += 1
+            continue
+        if char.isspace():
+            close = text.find(")", index)
+            if close < 0:
+                return None
+            title = text[index:close]
+            if len(title.strip()) > 200 or any(
+                char in title for char in "\r\n\ue000\ue001"
+            ):
+                return None
+            return close + 1
+        index += 1
+    return None
+
+
 def _long_link_spans(text: str) -> list[tuple[int, int]]:
-    """返回限长链接正则（``_MD_LINK_RE``）漏掉的超长 Markdown 链接区间。
+    """补齐正则链接扫描漏掉的超长或带配平括号 URL 的 Markdown 链接区间。
 
     提高 ``_MD_LINK_RE`` 的限长不可行（满屏 "[" 时无界回溯是平方），这里只用
     单向游标：pos 只前进，每段文字至多被扫一次，整体线性。
@@ -629,22 +794,72 @@ def _long_link_spans(text: str) -> list[tuple[int, int]]:
         if blocked:
             pos = close + 2
             continue
-        # 与 _MD_LINK_RE 同义：URL 到空白或 ")" 为止，可带一段标题。
-        # 没有任何收尾括号时，正则的 20000 字符上限会让每个 `](` 重扫同一
-        # 个尾部；此时后面不可能再有可闭合链接，直接结束扫描。
-        closing = text.find(")", close + 2)
-        if closing < 0:
+        # URL 允许成对括号；不平衡或缺少收尾括号时跳到下一候选。
+        if ")" not in text[close + 2 :]:
             break
-        tail_match = _LINK_TAIL_RE.match(text, close + 2)
-        if tail_match is None:
-            # 当前候选已经覆盖到最近的收尾括号；跳过它，避免 malformed `](`
-            # 在同一长尾上反复回溯。
-            pos = closing + 1
+        link_end = _markdown_link_end(text, close + 2)
+        if link_end is None:
+            pos = close + 2
             continue
-        end = tail_match.end() - 1
-        spans.append((open_bracket, end + 1))
-        pos = end + 1
+        spans.append((open_bracket, link_end))
+        pos = link_end
     return spans
+
+
+def _long_open_link_tail_spans(text: str) -> list[tuple[int, int]]:
+    """Linear fallback for an unclosed trailing link beyond the bounded regexes."""
+    line_start = text.rfind("\n") + 1
+    line = text[line_start:]
+    close = line.rfind("](")
+    if close >= 0 and _markdown_link_end(line, close + 2) is None:
+        start = line.rfind("[", 0, close)
+        if start >= 0 and not any(
+            char in line[start:] for char in "\ue000\ue001"
+        ):
+            return [(line_start + start, len(text))]
+    if "]" not in line or line.endswith("]"):
+        # Label still arriving, or the closing "]" arrived before "(": wait for
+        # the next chunk instead of splitting inside the soon-to-be link.
+        end = len(line) - (1 if line.endswith("]") else 0)
+        start = line.rfind("[", 0, end)
+        if start >= 0 and not any(char in line[start:] for char in "\ue000\ue001"):
+            return [(line_start + start, len(text))]
+    return []
+
+
+_URL_TAIL_RE = re.compile(
+    r"[^\s<>\"'\u3000-\u303f\uff00-\uffef\ue000-\ue001)]+"
+)
+
+
+def _url_spans(text: str) -> list[tuple[int, int]]:
+    """URL spans with balanced closing parentheses, as in Markdown link paths."""
+    spans: list[tuple[int, int]] = []
+    for match in _URL_RE.finditer(text):
+        start, end = match.span()
+        open_parens = match.group(0).count("(")
+        close_parens = 0
+        while end < len(text) and text[end] == ")":
+            if open_parens <= close_parens:
+                break
+            close_parens += 1
+            end += 1
+            tail = _URL_TAIL_RE.match(text, end)
+            if tail is not None:
+                open_parens += tail.group(0).count("(")
+                end = tail.end()
+        spans.append((start, end))
+    return spans
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def mask_uncuttable_spans(
@@ -688,20 +903,32 @@ def mask_uncuttable_spans(
                 continue
             for match in pattern.finditer(masked, start, end):
                 quote(*match.span("code"))
-    if _NESTED_OPEN_RE.search("".join(marks)):
-        for start, end in _bracket_link_spans("".join(marks)):
+    masked_text = "".join(marks)
+    # 行内代码已经换成占位符；链接扫描时把它还原成普通填充字符（保留换行），
+    # 这样 ``[use `foo()`](url)`` 仍是一个完整链接，而不是只剩两侧括号。
+    link_scan = "".join(
+        ("\n" if char in "\r\n" else "x")
+        if masked_text[index] in "\ue000\ue001"
+        else masked_text[index]
+        for index, char in enumerate(text)
+    )
+    if _NESTED_OPEN_RE.search(link_scan):
+        for start, end in _bracket_link_spans(link_scan):
             quote(start, end)
     else:
-        for match in _MD_LINK_RE.finditer("".join(marks)):
+        for match in _MD_LINK_RE.finditer(link_scan):
             quote(*match.span())
         if open_tails:
-            for match in _MD_LINK_OPEN_TAIL_RE.finditer("".join(marks)):
+            for match in _MD_LINK_OPEN_TAIL_RE.finditer(link_scan):
                 quote(*match.span())
-        for start, end in _long_link_spans("".join(marks)):
+        for start, end in _long_link_spans(link_scan):
             quote(start, end)
-    for match in _URL_RE.finditer("".join(marks)):
-        quote(*match.span())
-    return sorted(spans)
+    if open_tails:
+        for start, end in _long_open_link_tail_spans(link_scan):
+            quote(start, end)
+    for start, end in _url_spans("".join(marks)):
+        quote(start, end)
+    return _merge_spans(spans)
 
 
 # 链接文本里又出现 "["：外层链接的真实边界只有方括号平衡扫描判得出来，_MD_LINK_RE
@@ -733,17 +960,8 @@ def _bracket_link_spans(text: str) -> list[tuple[int, int]]:
         close = close_of.get(start)
         if close is None or close + 1 >= len(text) or text[close + 1] != "(":
             continue
-        # 收尾必须与 _MD_LINK_RE 同义：URL 到空白或 ")" 为止，可带一段标题。
-        # 只按「第一个终止符是 )」判会把标题链接判成不合法，于是漏遮。
-        closing = text.find(")", close + 2)
-        if closing < 0:
-            break
-        if closing - (close + 2) > 20000:
-            skip_until = closing + 1
-            continue
-        tail_match = _LINK_TAIL_RE.match(text, close + 2)
-        if tail_match is None:
-            skip_until = closing + 1
+        link_end = _markdown_link_end(text, close + 2)
+        if link_end is None:
             continue
         if (
             text.find("\n", start, close) >= 0
@@ -751,9 +969,8 @@ def _bracket_link_spans(text: str) -> list[tuple[int, int]]:
             or text.find("\ue001", start, close) >= 0
         ):
             continue
-        end = tail_match.end() - 1
-        spans.append((start, end + 1))
-        skip_until = end + 1
+        spans.append((start, link_end))
+        skip_until = link_end
     return spans
 
 
@@ -890,10 +1107,39 @@ def cap_segments(
     return head + tails
 
 
+def _placeholder_start_containing(text: str, boundary: int) -> int | None:
+    """Return the start of a masked ``\\ue000N\\ue001`` atom containing boundary."""
+    index = boundary
+    while index > 0 and text[index - 1].isdigit():
+        index -= 1
+    if index == 0 or text[index - 1] != "\ue000":
+        return None
+    digits_end = index
+    while digits_end < len(text) and text[digits_end].isdigit():
+        digits_end += 1
+    if (
+        digits_end > index
+        and digits_end < len(text)
+        and text[digits_end] == "\ue001"
+        and index <= boundary <= digits_end
+    ):
+        return index - 1
+    return None
+
+
 def _shift_boundary_off_grapheme(text: str, boundary: int) -> int:
     """将切点移到组合字符或 emoji 之前；没有可用切点时返回 0。"""
     while 0 < boundary < len(text):
         previous, following = text[boundary - 1], text[boundary]
+        if previous in "\x00\ue002\ue003\ue004" and following in "01":
+            return boundary - 1
+        placeholder_start = (
+            _placeholder_start_containing(text, boundary)
+            if previous.isdigit() or following.isdigit()
+            else None
+        )
+        if placeholder_start is not None:
+            return placeholder_start
         if (
             unicodedata.category(following).startswith("M")
             or following == "\u200d"
@@ -1003,6 +1249,78 @@ def split_oversized_segments(segments: list[str]) -> list[str]:
     return result
 
 
+def _clean_split_parts(
+    parts: list[str],
+    *,
+    head_clean_marks: str,
+    tail_clean_marks: str,
+) -> list[str]:
+    """Clean only boundaries introduced by ``split_oversized_segments``."""
+    full = "".join(parts)
+    boundaries: list[int] = []
+    offset = 0
+    for part in parts[:-1]:
+        offset += len(part)
+        boundaries.append(offset)
+    spans = mask_uncuttable_spans(full, open_tails=True)
+    numbers = [match.span() for match in _NUMBER_RE.finditer(full)]
+    unsafe: set[int] = set()
+    for boundary in boundaries:
+        if any(start < boundary < end for start, end in spans) or any(
+            start < boundary < end for start, end in numbers
+        ):
+            unsafe.add(boundary)
+            continue
+        left = full[boundary - 1]
+        right = full[boundary]
+        # 标点夹在两侧文件名/数字字符之间时，可能是文件名、域名或数字的一部分。
+        if (
+            right in ".:："
+            and boundary + 1 < len(full)
+            and (left.isalnum() or left in "_-")
+            and (full[boundary + 1].isalnum() or full[boundary + 1] in "_-")
+        ) or (
+            left in ".,:："
+            and boundary >= 2
+            and (right.isalnum() or right in "_-")
+            and (full[boundary - 2].isalnum() or full[boundary - 2] in "_-")
+        ):
+            unsafe.add(boundary)
+    cleaned: list[str] = []
+    offset = 0
+    for index, part in enumerate(parts):
+        text = part
+        start = offset
+        end = offset + len(part)
+        offset = end
+        if index and start not in unsafe and head_clean_marks:
+            text = clean_segment_head(text, head_clean_marks)
+        if index + 1 < len(parts) and end not in unsafe and tail_clean_marks:
+            text = clean_segment_tail(text, tail_clean_marks)
+        cleaned.append(text)
+    return cleaned
+
+
+def split_and_clean_segments(
+    segments: list[str],
+    *,
+    head_clean_marks: str = "",
+    tail_clean_marks: str = "",
+) -> list[str]:
+    """Respect the length limit, cleaning marks exposed only at new cut points."""
+    result: list[str] = []
+    for segment in segments:
+        parts = split_oversized_segments([segment])
+        if len(parts) > 1 and (head_clean_marks or tail_clean_marks):
+            parts = _clean_split_parts(
+                parts,
+                head_clean_marks=head_clean_marks,
+                tail_clean_marks=tail_clean_marks,
+            )
+        result.extend(parts)
+    return result
+
+
 def strip_thinking_content(text: str) -> str:
     if not text:
         return ""
@@ -1042,6 +1360,22 @@ def extract_json_array_text(raw_text: str) -> str:
             continue
         if isinstance(parsed, list):
             return candidate
+    # 模型在数组后附一句说明（例如「完毕 [注]」）时，末个 "]" 会落在说明里。
+    # raw_decode 在数组真正结束处停止，不再要求后面没有别的文字。
+    decoder = json.JSONDecoder()
+    attempts = 0
+    for index, char in enumerate(result_text):
+        if char != "[":
+            continue
+        attempts += 1
+        if attempts > 32:
+            break
+        try:
+            parsed, end = decoder.raw_decode(result_text, index)
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            continue
+        if isinstance(parsed, list):
+            return result_text[index:end]
     return result_text
 
 
@@ -1136,6 +1470,10 @@ def split_text_at_brackets(text: str) -> list[str]:
             buffer.append(text[index:])
             index = len(text)
             break
+        while scan_index < len(text) and (
+            _shift_boundary_off_grapheme(text, scan_index) != scan_index
+        ):
+            scan_index += 1
 
         if buffer:
             parts.append("".join(buffer))
@@ -1192,8 +1530,19 @@ def _stage_sentences(segments: list[str]) -> list[str]:
         rest = seg.lstrip(STRONG_BOUNDARY_MARKS)
         leading_marks = seg[: len(seg) - len(rest)]
         sentences: list[str] = []
+        start = 0
         for match in SENTENCE_BOUNDARY_RE.finditer(rest):
-            sentence = match.group(0).strip()
+            if match.end() == len(rest):
+                break
+            boundary = _shift_boundary_off_grapheme(rest, match.end())
+            if boundary <= start:
+                continue
+            sentence = rest[start:boundary].strip()
+            if sentence:
+                sentences.append(sentence)
+            start = boundary
+        if start < len(rest):
+            sentence = rest[start:].strip()
             if sentence:
                 sentences.append(sentence)
         if not sentences:
@@ -1246,8 +1595,8 @@ def same_content(
 ) -> bool:
     """只允许在分段边界省略配置准许清理的标点。
 
-    普通文本允许空白差异，代码、链接和表格的内容与空白必须完全一致。
-    未启用自定义清理时，沿用省略单个句末「。」的规则。
+    段界处允许空白增删，段内不能吞掉原文已有的空白；代码、链接和表格的
+    内容与空白必须完全一致。未启用自定义清理时，沿用省略单个句末「。」的规则。
     """
     source_atoms = [
         text[start:end].rstrip("\r\n") for start, end in mask_uncuttable_spans(text)
@@ -1264,15 +1613,30 @@ def same_content(
     ] != [match.group(0) for match in _NUMBER_RE.finditer(text)]:
         return False
 
-    source = [char for char in text if not char.isspace()]
+    source = [(index, char) for index, char in enumerate(text) if not char.isspace()]
+    tail_entries = tuple(
+        entry
+        for mark in (_mark_entries(tail_clean_marks) if tail_clean_enabled else ())
+        if (entry := tuple(char for char in mark if not char.isspace()))
+    )
     cursor = 0
     for index, segment in enumerate(segments):
+        previous_was_space = False
+        first_in_segment = True
         for char in segment:
             if char.isspace():
+                previous_was_space = True
                 continue
-            if cursor >= len(source) or source[cursor] != char:
+            if cursor >= len(source) or source[cursor][1] != char:
                 return False
+            if not first_in_segment:
+                source_gap = source[cursor][0] > source[cursor - 1][0] + 1
+                # 允许模型补空白（换行/空格归一化），但不能吞掉原文已有的词间空白。
+                if source_gap and not previous_was_space:
+                    return False
             cursor += 1
+            previous_was_space = False
+            first_in_segment = False
         next_char = (
             next(
                 (char for char in segments[index + 1] if not char.isspace()),
@@ -1282,15 +1646,37 @@ def same_content(
             else None
         )
         if tail_clean_enabled:
-            while (
-                cursor < len(source)
-                and source[cursor] in tail_clean_marks
-                and source[cursor] != next_char
-            ):
-                cursor += 1
-        elif cursor < len(source) and source[cursor] == "。" and next_char != "。":
+            while cursor < len(source):
+                matched = next(
+                    (
+                        entry
+                        for entry in tail_entries
+                        if entry[0] != next_char
+                        and tuple(char for _, char in source[cursor : cursor + len(entry)])
+                        == entry
+                    ),
+                    None,
+                )
+                if matched is None:
+                    break
+                cursor += len(matched)
+        elif cursor < len(source) and source[cursor][1] == "。" and next_char != "。":
             cursor += 1
-    return cursor == len(source)
+    if cursor != len(source):
+        return False
+    # 段界不能落在组合 emoji、国旗或附加符号的字素簇内部。
+    nonempty = [segment for segment in segments if segment.strip()]
+    for left, right in pairwise(nonempty):
+        left_part = left.rstrip()
+        right_part = right.lstrip()
+        if (
+            left_part
+            and right_part
+            and _shift_boundary_off_grapheme(left_part + right_part, len(left_part))
+            != len(left_part)
+        ):
+            return False
+    return True
 
 
 def normalize_segments(segments: Any, *, max_segments: int) -> list[str]:

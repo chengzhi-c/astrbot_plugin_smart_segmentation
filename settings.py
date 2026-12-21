@@ -44,6 +44,21 @@ class SegmentationSettings:
 _DEFAULTS = SegmentationSettings()
 
 
+class CleanMarks(str):
+    """Cleaning marks as one string plus the configured list entries.
+
+    A configured mark can consist of several code points (for example "❤️" or
+    "!!"). ``str.join`` alone would lose those entry boundaries.
+    """
+
+    entries: tuple[str, ...]
+
+    def __new__(cls, value: str, entries: tuple[str, ...]):
+        instance = super().__new__(cls, value)
+        instance.entries = entries
+        return instance
+
+
 def as_bool(value: Any, default: bool) -> bool:
     if isinstance(value, bool):
         return value
@@ -96,10 +111,11 @@ def _bounded_float(
 
 def _cleaning_marks(config: Mapping[str, Any], key: str, default: str) -> str:
     value = config.get(key, default)
-    if isinstance(value, list) and all(
+    if isinstance(value, (list, tuple)) and all(
         isinstance(mark, str) for mark in value
     ):
-        return "".join(value)
+        entries = tuple(value)
+        return CleanMarks("".join(entries), entries)
     return default
 
 

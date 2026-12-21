@@ -36,6 +36,9 @@ class _FakeEvent:
     def set_extra(self, key, value) -> None:
         self.extra[key] = value
 
+    def get_platform_name(self) -> str:
+        return self.platform_meta.name
+
 
 @pytest.fixture(autouse=True)
 def _restore_stage_process():
@@ -78,20 +81,14 @@ async def test_patch_wraps_real_streaming_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_waits_for_previous_session_followups() -> None:
+async def test_streaming_consumes_without_waiting_for_previous_session_followups() -> None:
     previous_started, release_previous = asyncio.Event(), asyncio.Event()
-    first_consumed = 0
-    second_consumed = 0
+    consumed = 0
 
-    async def first_source():
-        nonlocal first_consumed
-        first_consumed += 1
+    async def source():
+        nonlocal consumed
+        consumed += 1
         yield MessageChain([Plain("第一句。第二句。")])
-
-    async def second_source():
-        nonlocal second_consumed
-        second_consumed += 1
-        yield MessageChain([Plain("第三句。第四句。")])
 
     plugin = SmartSegmentationPlugin(
         _FakeContext(),  # type: ignore[arg-type]
@@ -99,14 +96,9 @@ async def test_stream_waits_for_previous_session_followups() -> None:
     )
     result = MessageEventResult(
         result_content_type=ResultContentType.STREAMING_RESULT,
-        async_stream=first_source(),
+        async_stream=source(),
     )
     event = _FakeEvent(result)
-    second_result = MessageEventResult(
-        result_content_type=ResultContentType.STREAMING_RESULT,
-        async_stream=second_source(),
-    )
-    second_event = _FakeEvent(second_result)
 
     async def send_previous_follow_up():
         previous_started.set()
@@ -117,51 +109,26 @@ async def test_stream_waits_for_previous_session_followups() -> None:
         event.unified_msg_origin,
         event,  # type: ignore[arg-type]
     )
-    first_task = second_task = None
+    stream = None
     try:
         await asyncio.wait_for(previous_started.wait(), timeout=1)
         async for _ in ResultDecorateStage.process(ResultDecorateStage(), event):
             pass
-        async for _ in ResultDecorateStage.process(
-            ResultDecorateStage(), second_event
-        ):
-            pass
 
         stream = result.async_stream
-        second_stream = second_result.async_stream
-        first_task = asyncio.create_task(anext(stream))
-        await asyncio.sleep(0)
-        assert first_consumed == 0
-        assert not first_task.done()
-        second_task = asyncio.create_task(anext(second_stream))
-        await asyncio.sleep(0)
-        assert second_consumed == 0
-
-        release_previous.set()
-        await previous
-        first = await first_task
-        await asyncio.sleep(0)
-        assert second_consumed == 0
+        first = await asyncio.wait_for(anext(stream), timeout=1)
+        assert consumed == 1
         remainder = [chain async for chain in stream]
-        second_first = await second_task
-        second_remainder = [chain async for chain in second_stream]
         texts = [first.get_plain_text(), *(chain.get_plain_text() for chain in remainder)]
         assert texts == [
             "第一句。",
             "第二句。",
         ]
-        assert [
-            second_first.get_plain_text(),
-            *(chain.get_plain_text() for chain in second_remainder),
-        ] == ["第三句。", "第四句。"]
     finally:
         release_previous.set()
         await previous
-        tasks = [task for task in (first_task, second_task) if task is not None]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if stream is not None:
+            await stream.aclose()
         await plugin.terminate()
 
 

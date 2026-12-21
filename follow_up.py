@@ -30,17 +30,8 @@ _PENDING_RECORD_EXTRA_KEY = "smart_segmentation_pending_record"
 _APPLIED_EXTRA_KEY = "smart_segmentation_applied_result"
 _FIRST_SEND_DISPATCHER_EXTRA_KEY = "smart_segmentation_first_send_dispatcher"
 _FIRST_PLAIN_ATTR = "_smart_segmentation_first_plain"
-_SESSION_TURN_EXTRA_KEY = "smart_segmentation_session_turn"
 # 宿主与其他插件读取此列表，确认当前事件已发往当前会话的文本。
 SENT_TEXTS_EXTRA_KEY = "_send_message_to_user_current_session_plain_texts"
-
-
-@dataclass(slots=True)
-class SessionTurn:
-    session: str
-    ready: asyncio.Future[None]
-    event: Any
-    previous: SessionTurn | None = None
 
 
 @dataclass(slots=True)
@@ -52,12 +43,13 @@ class PendingFollowUp:
     delay_max: float
     expires_at: float
     event: AstrMessageEvent
-    session_turn: SessionTurn | None = None
+    prefix: tuple[Any, ...] = ()
     first_send_delivered: bool = False
     first_send_failed: bool = False
     first_send_unknown: bool = False
     first_send_in_progress: bool = False
     handoff: asyncio.Event | None = None
+    owner: Any = None
 
 
 class FollowUpDispatcher:
@@ -74,8 +66,6 @@ class FollowUpDispatcher:
         self._session_locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
         )
-        # A turn spans the host's initial send and the plugin's follow-up hook.
-        self._session_turns: dict[str, SessionTurn] = {}
         self._guards: set[str] = set()
         self._stopping = False
         # 旧宿主没有后台任务注册接口，保留原来的插件内任务管理。
@@ -106,121 +96,12 @@ class FollowUpDispatcher:
                 )
         self._tasks.clear()
         self._pending_waiters.clear()
-        for pending in self._pending.values():
-            self.finish_session_turn(pending.event, pending.session_turn)
-        turns = list(self._session_turns.values())
-        while turns:
-            turn = turns.pop()
-            if turn.previous is not None:
-                turns.append(turn.previous)
-            self.finish_session_turn(turn=turn)
-        self._session_turns.clear()
         self._session_locks.clear()
         self._pending.clear()
         self._guards.clear()
 
     def is_session_guarded(self, session: str) -> bool:
         return session in self._guards
-
-    async def wait_for_session_idle(self, session: str) -> None:
-        lock = self._session_locks.get(session)
-        if lock is not None:
-            async with lock:
-                pass
-
-    def begin_session_turn(self, event: Any, session: str) -> SessionTurn:
-        previous = self._session_turns.get(session)
-        loop = asyncio.get_running_loop()
-        turn = SessionTurn(
-            session=session,
-            ready=loop.create_future(),
-            event=event,
-            previous=previous,
-        )
-        self._session_turns[session] = turn
-        event.set_extra(_SESSION_TURN_EXTRA_KEY, turn)
-        task = asyncio.current_task()
-        if task is not None:
-            task.add_done_callback(lambda _: self._finish_pipeline(turn))
-        else:
-            self._finish_pipeline(turn)
-        return turn
-
-    async def wait_for_session_turn(self, turn: SessionTurn) -> None:
-        previous = turn.previous
-        while previous is not None:
-            if not previous.ready.done():
-                event = previous.event
-                pending_id = self.pending_id_of(event)
-                pending = self._pending.get(pending_id)
-                applied = event.get_extra(_APPLIED_EXTRA_KEY, None)
-                result = event.get_result()
-                if (
-                    pending is not None
-                    and applied is not None
-                    and not (
-                        pending.first_send_in_progress
-                        or pending.first_send_delivered
-                        or pending.first_send_failed
-                        or pending.first_send_unknown
-                    )
-                    and (
-                        event.is_stopped()
-                        or result is None
-                        or (result is applied and not result.chain)
-                    )
-                ):
-                    self.discard(pending_id)
-                    self.clear_extras(event)
-                    self.finish_session_turn(event, previous)
-                await asyncio.shield(previous.ready)
-            previous = previous.previous
-
-    def _finish_pipeline(self, turn: SessionTurn) -> None:
-        if turn.ready.done():
-            return
-        pending_id = self.pending_id_of(turn.event)
-        if pending_id:
-            orphan_task = self.flush_stale(pending_id)
-            self.clear_extras(turn.event)
-            if orphan_task is not None or turn.ready.done():
-                return
-        self.finish_session_turn(turn.event, turn)
-
-    async def queue_session_turn(self, event: Any, session: str) -> SessionTurn:
-        turn = self.begin_session_turn(event, session)
-        try:
-            await self.wait_for_session_turn(turn)
-        except BaseException:
-            self.finish_session_turn(event, turn)
-            raise
-        return turn
-
-    def session_turn_of(self, event: Any) -> SessionTurn | None:
-        return event.get_extra(_SESSION_TURN_EXTRA_KEY, None)
-
-    def finish_session_turn(
-        self,
-        event: Any = None,
-        turn: SessionTurn | None = None,
-    ) -> None:
-        if turn is None:
-            return
-        if (
-            event is not None
-            and event.get_extra(_SESSION_TURN_EXTRA_KEY, None) is turn
-        ):
-            event.set_extra(_SESSION_TURN_EXTRA_KEY, None)
-        if not turn.ready.done():
-            turn.ready.set_result(None)
-        if self._session_turns.get(turn.session) is turn:
-            previous = turn.previous
-            while previous is not None and previous.ready.done():
-                previous = previous.previous
-            if previous is None:
-                self._session_turns.pop(turn.session)
-            else:
-                self._session_turns[turn.session] = previous
 
     # --- event bookkeeping (de-dupe + pending handoff) ---
 
@@ -257,43 +138,44 @@ class FollowUpDispatcher:
                 and not (record.first_send_delivered or record.first_send_failed)
             ):
                 dispatcher._hold_pending(pending_id, record)
-            pending = (
-                dispatcher._pending.get(pending_id)
-                if pending_id
-                and dispatcher.is_first_segment_send(event, pending_id, message)
-                else None
+            first_message = bool(pending_id) and dispatcher._is_first_segment_message(
+                event, message
             )
-            if pending is not None:
-                pending.first_send_in_progress = True
+            pending = dispatcher._pending.get(pending_id) if first_message else None
+            target = pending if pending is not None else (record if first_message else None)
+            if target is not None:
+                target.first_send_in_progress = True
             try:
                 result = await original_send(message)
             except (Exception, asyncio.CancelledError):
-                if pending is not None:
+                if target is not None:
                     # TTS 与文字可能分别发送；一次未知结果不能被另一次明确失败覆盖。
-                    pending.first_send_unknown = True
-                    pending.first_send_failed = False
+                    target.first_send_unknown = True
+                    target.first_send_failed = False
                 raise
             finally:
-                if pending is not None:
-                    pending.first_send_in_progress = False
-            if pending is not None:
+                if target is not None:
+                    target.first_send_in_progress = False
+            if target is not None:
                 if result is False:
-                    pending.first_send_failed = not pending.first_send_unknown
+                    target.first_send_failed = not target.first_send_unknown
                 else:
-                    pending.first_send_delivered = True
+                    target.first_send_delivered = True
             return result
 
         event.send = tracked_send
 
-    def is_first_segment_send(self, event: Any, pending_id: str, message: Any) -> bool:
-        if pending_id not in self._pending or not isinstance(message, MessageChain):
+    def _is_first_segment_message(self, event: Any, message: Any) -> bool:
+        if not isinstance(message, MessageChain):
             return False
         applied = event.get_extra(_APPLIED_EXTRA_KEY, None)
         if event.get_result() is not applied:
             return False
         if message is applied:
             return True
-        first_plain = getattr(applied, _FIRST_PLAIN_ATTR)
+        first_plain = getattr(applied, _FIRST_PLAIN_ATTR, None)
+        if first_plain is None:
+            return False
         # Record 会从原链抽走（4.16 没有 text）；Image/Node 仍共享组件身份。
         return any(
             (
@@ -307,9 +189,33 @@ class FollowUpDispatcher:
             for component in message.chain
         )
 
+    def is_first_segment_send(self, event: Any, pending_id: str, message: Any) -> bool:
+        return pending_id in self._pending and self._is_first_segment_message(
+            event, message
+        )
+
     def is_result_applied(self, event: Any, result: Any) -> bool:
         marker = event.get_extra(_APPLIED_EXTRA_KEY, None)
         return marker is not None and marker is result
+
+    def adopt_pending(self, event: Any) -> bool:
+        """热重载后接管旧实例的补发记录，包括首段已发出但交接钩子未跑的情况。"""
+        pending_id = self.pending_id_of(event)
+        record = event.get_extra(_PENDING_RECORD_EXTRA_KEY, None)
+        if (
+            not pending_id
+            or pending_id in self._pending
+            or record is None
+            or getattr(record, "event", None) is not event
+        ):
+            return False
+        previous = event.get_extra(_FIRST_SEND_DISPATCHER_EXTRA_KEY, None)
+        if isinstance(previous, FollowUpDispatcher) and previous is not self:
+            # 旧实例可能没有执行 terminate；交接后不能让它的回收任务再补发。
+            previous.discard(pending_id)
+        self._hold_pending(pending_id, record)
+        event.set_extra(_FIRST_SEND_DISPATCHER_EXTRA_KEY, self)
+        return True
 
     def pending_id_of(self, event: Any) -> str:
         return event.get_extra(_PENDING_EXTRA_KEY, "")
@@ -326,7 +232,7 @@ class FollowUpDispatcher:
         event: AstrMessageEvent,
         segments: list[str],
         settings: SegmentationSettings,
-        session_turn: SessionTurn | None = None,
+        prefix: tuple[Any, ...] = (),
     ) -> str:
         self.reap_expired()
         pending_id = uuid4().hex
@@ -338,12 +244,13 @@ class FollowUpDispatcher:
             delay_max=settings.delay_max,
             expires_at=time.monotonic() + PENDING_FOLLOW_UP_TTL_SECONDS,
             event=event,
-            session_turn=session_turn,
+            prefix=prefix,
         )
         self._hold_pending(pending_id, pending)
         return pending_id
 
     def _hold_pending(self, pending_id: str, pending: PendingFollowUp) -> None:
+        pending.owner = self
         self._pending[pending_id] = pending
         if self._register_background_task is not None:
             # 前台结束但交接钩子缺失时，宿主仍需能找到并停止这轮待补发内容。
@@ -425,23 +332,20 @@ class FollowUpDispatcher:
         if self._stopping or not (
             pending.first_send_delivered or pending.first_send_failed
         ):
-            self.finish_session_turn(pending.event, pending.session_turn)
             return None
         start_index = 1 if pending.first_send_delivered else 0
         logger.warning(
             "智能分段:上一轮 %s 段未及时发出，已合并补发剩余内容",
             len(pending.segments) - start_index,
         )
+        # 已由过期回收接手的记录不再留给迟到的发送后钩子认领。
+        self.clear_extras(pending.event)
         # 与正常补发共用会话锁，保持发送顺序。
-        task = self._track(
+        return self._track(
             lambda: self._run_orphan(pending, start_index=start_index),
             pending.session,
             pending.event,
         )
-        task.add_done_callback(
-            lambda _: self.finish_session_turn(pending.event, pending.session_turn)
-        )
-        return task
 
     async def _run_orphan(
         self,
@@ -474,7 +378,11 @@ class FollowUpDispatcher:
                     pending.segments[start_index:],
                     start=start_index,
                 ):
-                    if self._stopping or not self._is_enabled():
+                    if (
+                        self._stopping
+                        or pending.owner is not self
+                        or not self._is_enabled()
+                    ):
                         return
                     delay = calculate_send_delay(
                         segment,
@@ -484,9 +392,20 @@ class FollowUpDispatcher:
                     )
                     if delay > 0:
                         await asyncio.sleep(delay)
-                    if self._stopping or not self._is_enabled():
+                    if (
+                        self._stopping
+                        or pending.owner is not self
+                        or not self._is_enabled()
+                    ):
                         return
-                    sent = await self._send_segment(pending, segment)
+                    sent = await self._send_segment(
+                        pending,
+                        segment,
+                        prefix=pending.prefix if start_index == 0 and index == 0 else (),
+                    )
+                    if is_caller_cancelled():
+                        # 平台适配器可能吞掉 CancelledError 后正常返回，/stop 仍必须生效。
+                        raise asyncio.CancelledError
                     if not sent:
                         logger.warning(
                             "智能分段补发被拒绝，剩余 %s 段未发送",
@@ -514,8 +433,14 @@ class FollowUpDispatcher:
                 )
                 await self._send_merged_remainder(pending, index + 1)
 
-    async def _send_segment(self, pending: PendingFollowUp, segment: str) -> bool:
-        chain = MessageChain([Plain(segment)])
+    async def _send_segment(
+        self,
+        pending: PendingFollowUp,
+        segment: str,
+        *,
+        prefix: tuple[Any, ...] = (),
+    ) -> bool:
+        chain = MessageChain([*prefix, Plain(segment)])
         # 原事件保留被动回复所需的消息上下文；部分平台只支持这条发送通道。
         sent = await pending.event.send(chain)
         if sent is False:
@@ -537,13 +462,20 @@ class FollowUpDispatcher:
         )
         if not remainder:
             return
-        for segment in split_oversized_segments([remainder]):
-            if self._stopping or not self._is_enabled():
+        for chunk_index, segment in enumerate(split_oversized_segments([remainder])):
+            if (
+                self._stopping
+                or pending.owner is not self
+                or not self._is_enabled()
+            ):
                 return
             try:
-                if not await self._send_segment(pending, segment):
+                prefix = pending.prefix if index == 0 and chunk_index == 0 else ()
+                if not await self._send_segment(pending, segment, prefix=prefix):
                     logger.warning("智能分段剩余内容合并补发被拒绝")
                     return
+                if is_caller_cancelled():
+                    raise asyncio.CancelledError
             except asyncio.CancelledError:
                 if is_caller_cancelled():
                     raise

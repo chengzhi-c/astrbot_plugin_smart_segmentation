@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from astrbot.api import logger
@@ -36,16 +36,10 @@ class StreamingPatchManager:
         *,
         owner_token: str,
         get_settings: Callable[[], SegmentationSettings | None],
-        wait_for_session_idle: Callable[[str], Awaitable[None]],
-        queue_session_turn: Callable[[AstrMessageEvent], Awaitable[Any]],
-        finish_session_turn: Callable[[AstrMessageEvent, Any], None],
     ) -> None:
         self._owner_token = owner_token
         self._instance_id: int | None = None
         self._get_settings = get_settings
-        self._wait_for_session_idle = wait_for_session_idle
-        self._queue_session_turn = queue_session_turn
-        self._finish_session_turn = finish_session_turn
         self._stopping = False
         self._desired_enabled = False
         self._holder: Any = None
@@ -203,21 +197,7 @@ class StreamingPatchManager:
                 if not manager._stopping and is_streaming_result(result):
                     settings = manager._get_settings()
                     if settings is not None and settings.streaming_compat_enabled:
-                        decorate_streaming_result(
-                            event,
-                            result,
-                            settings,
-                            wait_for_session_idle=lambda: manager._wait_for_session_idle(
-                                event.unified_msg_origin,
-                            ),
-                            queue_session_turn=lambda: manager._queue_session_turn(
-                                event,
-                            ),
-                            finish_session_turn=lambda turn: manager._finish_session_turn(
-                                event,
-                                turn,
-                            ),
-                        )
+                        decorate_streaming_result(event, result, settings)
             except Exception as exc:
                 # 装饰失败不能让整条消息发不出去（补丁不在 handler 注册表里，
                 # 异常会穿过整个管线）：按未打补丁的语义继续。
