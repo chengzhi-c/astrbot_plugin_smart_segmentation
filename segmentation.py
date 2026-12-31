@@ -4,6 +4,7 @@ import json
 import random
 import re
 import unicodedata
+from collections.abc import Callable, Iterator
 from itertools import pairwise
 from typing import Any
 
@@ -15,18 +16,26 @@ from .bounds import (
     DELAY_JITTER_SECONDS,
     MAX_SEGMENT_CHARS,
 )
+from .settings import Marks
 
 # 属性必须是 name=value 的语法：<think about this> 是普通英文句子，不能吞掉后文。
-# 名称、值长度都设上限，避免把整段正文当属性扫描。
 _THINK_ATTR_NAME = r"[A-Za-z_:][A-Za-z0-9_.:-]*"
-_THINK_ATTR_VALUE = (
-    r'"[^"<>\n]{0,200}"|\'[^\'<>\n]{0,200}\'|[^\s"\'=<>`]{1,200}'
+_THINK_ATTR_VALUE = r'"[^"]*"|\'[^\']*\'|(?:[^\s"\'=<>/`]|/(?!>))++'
+_THINK_ATTRS = rf"(?:\s+{_THINK_ATTR_NAME}\s*=\s*(?:{_THINK_ATTR_VALUE}))*"
+_THINK_TAG_TAIL_RE = re.compile(
+    r"""</?think(?:ing)?(?=[\s/])(?:[^<>"']++|"[^"]*"|'[^']*')*(?:"[^"]*|'[^']*)?\Z""",
+    re.IGNORECASE,
 )
-_THINK_ATTRS = (
-    rf"(?:[ \t]+{_THINK_ATTR_NAME}[ \t]*=[ \t]*(?:{_THINK_ATTR_VALUE})){{0,8}}"
+_THINK_TAG_PREFIXES = ("<thinking", "</thinking")
+_THINK_PREFIX_LIMIT = max(map(len, _THINK_TAG_PREFIXES)) + 1
+# 跨帧前缀和完整标签共用 IGNORECASE 的大小写规则，保留原文偏移。
+_THINK_PREFIX_RE = re.compile(
+    "|".join(name[:i] for name in _THINK_TAG_PREFIXES for i in range(1, len(name) + 1)),
+    re.IGNORECASE,
 )
 _THINKING_TAG_RE = re.compile(
-    rf"<(?P<close>/)?(?P<name>think(?:ing)?){_THINK_ATTRS}[ \t]*(?P<selfclose>/)?>",
+    r"<(?P<close>/)?(?P<name>think(?:ing)?)"
+    rf"{_THINK_ATTRS}\s*(?P<selfclose>/)?>",
     flags=re.IGNORECASE,
 )
 _BLOCK_END_RE = re.compile(
@@ -37,33 +46,43 @@ _SETEXT_UNDERLINE_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*\r?")
 _CONTAINER_START_RE = re.compile(
     r" {0,3}(?:>|[-+*](?:[ \t]+|$)|(?P<number>[0-9]{1,9})[.)](?:[ \t]+|$))"
 )
-_CONTAINER_CODE_INDENT_RE = re.compile(
-    r" {0,3}(?:(?:>|[-+*]|[0-9]{1,9}[.)])[ \t]+)+(?: {4}|\t)"
+_CODE_INDENT = 4
+# 单引号可以跟在字符串前缀后，普通单词中的撇号不引入字符串。
+_STRING_PREFIX_RE = re.compile(r"(?<!\w)[bfrtu]{0,2}\Z", re.IGNORECASE)
+# 只筛选可能的代码缩进。容器标记后有空格时至少消耗一列，实际块归属由 Markdown-it 判定。
+_CODE_INDENT_HINT_RE = re.compile(r" {4}|[\W\d]*?(?: {5}|\t)")
+_LINE_ENDING = r"(?:\r\n?|\n)"
+_LINE_BREAK_RE = re.compile(_LINE_ENDING)
+# 帧首和反斜杠后的首个反引号单独判断转义，其余连续标记整段计数。
+_PLAIN_PART_RE = re.compile(
+    r"""[ \t]+|[^ \t\r\n'"`~\\]+|~+|(?<=[^\\])`+|.""", re.DOTALL
 )
+_TICK_RUN_RE = re.compile(r"(?<!\\)(\\*)(`+)")
 _MARKDOWN_BLOCKS = MarkdownIt("commonmark").disable("inline")
 
 
 def _markdown_blocks(text: str) -> list[tuple[str, int, int, int]]:
     """文本块的类型、字符区间，以及其最外层块的起点。"""
-    offsets = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text)), len(text)]
+    offsets = [0, *(match.end() for match in _LINE_BREAK_RE.finditer(text)), len(text)]
     blocks = []
     root_start = 0
     for token in _MARKDOWN_BLOCKS.parse(text):
         if token.map is None:
             continue
-        start, end = (offsets[line] for line in token.map)
+        first, last = token.map
         # 顶层列表项可以独立解析；前面的同级项无需保留在后续上下文中。
         if token.level == 0 or (token.type == "list_item_open" and token.level == 1):
-            root_start = start
+            root_start = offsets[first]
+        if token.type not in {"inline", "fence", "code_block", "html_block"}:
+            continue
+        start, end = offsets[first], offsets[last]
         if token.type == "fence":
-            closed = token.map[1] - token.map[0] > token.content.count("\n") + 1
-            if closed:
+            if last - first > token.content.count("\n") + 1:
                 end = start + len(text[start:end].rstrip("\r\n"))
             elif not text[end:].strip(" \t\r\n>"):
                 # 流式中的容器前缀可能尚未到齐，先留在未闭合围栏内。
                 end = len(text)
-        if token.type in {"inline", "fence", "code_block", "html_block"}:
-            blocks.append((token.type, start, end, root_start))
+        blocks.append((token.type, start, end, root_start))
     return blocks
 
 
@@ -85,372 +104,561 @@ def _root_line_state(line: str, paragraph: bool | None) -> tuple[bool, bool | No
     return False, paragraph is not False
 
 
+def _after_containers(text: str) -> str:
+    pos = 0
+    while prefix := _CONTAINER_START_RE.match(text, pos):
+        pos = prefix.end()
+    return text[pos:]
+
+
 class SegmentationParseError(ValueError):
     """Raised when model output cannot be parsed into usable segments."""
 
 
 class _ThinkingFilter:
-    def __init__(self) -> None:
-        self.depth = 0
-        self.tag = ""
+    def __init__(self, *, mask: str = "", outer_tag: str = "") -> None:
+        self.mask = mask
+        self.outer_tag = outer_tag
+        self.open_indents: list[int] = [0] if outer_tag else []
+        self.indented_example_tail = ""
+        self.thought: _ThinkingFilter | None = None
+        self.after_thought: str | None = None
+        self.indented_close = False
+        self.pending_answer: list[str] | None = None
+        self.tag: list[str] = []
+        self._reset_markdown()
+
+    def _reset_markdown(self) -> None:
+        # 行首、行内代码和待定标签都指向同一份原文，保留跨帧的 CRLF。
+        self.markdown: list[str] = []
+        self.inline_start = 0
+        self.inline_pending: int | None = None
+        self.inline_ticks = 0
         self.fence: tuple[str, int] | None = None
         self.fence_header = False
-        self.fence_pending: tuple[list[str], int] | None = None
-        self.inline_ticks = 0
-        self.inline_pending: list[str] | None = None
-        self.inline_pending_start = 0
-        self.inline_start = 0
-        self.markdown: list[str] = []
+        self.container_fence = ""
         self.marker = ""
         self.marker_length = 0
-        self.backslashes = 0
-        self.line_indent: int | None = 0
-        self.line: list[str] = []
-        self.paragraph: bool | None = None
-        self.indent_allowed = True
-        self.indented_line = False
         self.marker_at_line_start = False
+        self.escaped = False
+        self.paragraph: bool | None = None
+        self.needs_block_check = False
+        self._start_line()
+
+    def _start_line(self) -> None:
+        self.line_start = len(self.markdown)
+        # 裁剪已解析的块后，后续行的起点也可能回到 0。
+        self.first_line = self.line_start == 0
+        self.line_indent = 0
+        self.at_line_start = True
+        self.indented_line = False
         self.closing_fence = False
-        self.code_syntax_seen = False
+        self.code_quote = ""
+        self.quoted_opens = 0
+        # None 待判定，False 为已识别的正文，True 为代码行。
+        self.code_line: bool | None = None
+
+    def _emit(self, text: str, output: list[str]) -> None:
+        if self.inline_pending is None and not self.open_indents:
+            target = self.pending_answer if self.pending_answer is not None else output
+            target.append(text)
+
+    def _hide(self, length: int, output: list[str]) -> None:
+        if self.mask:
+            self._emit(self.mask * length, output)
+
+    def _keep_block(self, source: str, start: int, root: int) -> None:
+        # 保留容器前缀和末行，中间已确认的代码无需重扫。
+        if start < self.line_start:
+            first_end = _LINE_BREAK_RE.search(source, start).end()
+            del self.markdown[first_end : self.line_start]
+            self.line_start = first_end
+        del self.markdown[:root]
+        self.line_start -= root
 
     def _release_inline(self, output: list[str], *, literal: bool) -> None:
-        if self.inline_pending is None:
+        start = self.inline_pending
+        if start is None:
             return
-        pending = "".join(self.inline_pending)
         self.inline_pending = None
-        if (
-            literal
-            and self.fence is None
-            and "\n" in self.markdown[self.inline_start :]
-        ):
+        pending = "".join(self.markdown[start:])
+        if literal and self.fence is None and self.inline_start < self.line_start:
             source = "".join(self.markdown)
-            # 块结构优先于反引号；跨列表、引用或标题的标记不能遮住思考内容。
-            block = next(
-                (
-                    (start, root_start)
-                    for kind, start, end, root_start in _markdown_blocks(source)
-                    if kind == "inline"
-                    and start <= self.inline_start
-                    and len(source) <= end
-                ),
-                None,
-            )
-            literal = block is not None
-            if block is not None:
-                # 首行保留容器上下文，末行参与后续块判定；已确认的中间行无需重扫。
-                block_start, root_start = block
-                first_end = source.find("\n", block_start) + 1
-                last_start = source.rfind("\n") + 1
-                del self.markdown[first_end:last_start]
-                del self.markdown[:root_start]
+            # 反引号不能跨越列表、引用或标题的块边界。
+            for kind, begin, end, root in _markdown_blocks(source):
+                if (
+                    kind == "inline"
+                    and begin <= self.inline_start
+                    and end == len(source)
+                ):
+                    self._keep_block(source, begin, root)
+                    break
+            else:
+                literal = False
         if literal:
-            output.append(pending)
-        else:
-            del self.markdown[self.inline_pending_start :]
-            # 尾文已完整，只保留确实闭合的行内代码，避免回放再次建立待确认缓冲。
-            output.append(self.feed(pending, complete_inline=True))
-            if self.tag:
-                candidate, self.tag = self.tag, ""
-                self._write_plain(candidate, output)
+            self._emit(pending, output)
+            return
+
+        # 未配对的反引号按正文回放，尾文只识别确实闭合的行内代码。
+        del self.markdown[start:]
+        if self.line_start > start:
+            prefix = "".join(self.markdown)
+            self.line_start = max(prefix.rfind("\n"), prefix.rfind("\r")) + 1
+        self.code_line = False
+        output.append(self.feed(pending, complete_inline=True))
 
     def _finish_marker(self, output: list[str]) -> None:
         if not self.marker:
             return
-        if self.fence is not None and self.fence_header:
-            if self.fence[0] == "`" and self.marker == "`":
-                opened_length = self.inline_ticks or self.fence[1]
+        marker, length = self.marker, self.marker_length
+        self.marker = ""
+        if length >= 3:
+            self.needs_block_check = True
+        if self.fence is not None:
+            char, width = self.fence
+            if not self.fence_header:
+                self.closing_fence = (
+                    self.marker_at_line_start and marker == char and length >= width
+                )
+                return
+            if char != "`" or marker != "`":
+                return
+            # 开围栏的说明里出现反引号时，按行内代码处理。
+            self.fence = None
+            self.fence_header = False
+            self.inline_ticks = self.inline_ticks or width
+        elif self.marker_at_line_start and length >= 3:
+            self.fence = marker, length
+            self.fence_header = True
+        elif marker != "`":
+            return
+
+        if self.fence_header or not self.inline_ticks:
+            self.inline_start = len(self.markdown) - length
+            if not self.fence_header:
+                self.inline_ticks = length
+        elif length == self.inline_ticks:
+            self.inline_ticks = 0
+            self._release_inline(output, literal=True)
+            self.marker = ""
+
+    def _check_container_fence(self, line: str, paragraph: bool | None) -> None:
+        # 容器前缀遮住了开围栏，缩进闭围栏不能再开一个代码块。
+        if self.container_fence:
+            marker = line.lstrip(" \t>").rstrip(" \t")
+            if marker.startswith(self.container_fence) and not marker.strip(marker[0]):
+                self.container_fence = ""
+                self.closing_fence = True
+        elif self.fence is None and paragraph is False:
+            tail = _after_containers(line)
+            if tail != line and (opening := _FENCE_RE.match(tail)):
+                self.container_fence = opening["fence"]
+
+    def _newline(self, raw: str, output: list[str]) -> None:
+        line = "".join(self.markdown[self.line_start :])
+        block_end, paragraph = _root_line_state(line, self.paragraph)
+        # 回放删去标签后，已确认的正文续行仍属于原段落。
+        if self.code_line is False and not self.at_line_start and paragraph is None:
+            block_end, paragraph = False, self.paragraph is not False
+        if self.open_indents and self.needs_block_check:
+            self._check_container_fence(line, paragraph)
+        if self.fence_header:
+            self.inline_ticks = 0
+            # 围栏会中断上一段行内代码，只把开围栏之后的标签当作示例。
+            if (
+                self.inline_pending is not None
+                and self.inline_pending < self.inline_start
+            ):
                 self.fence = None
                 self.fence_header = False
-                self.fence_pending = None
-                self.inline_ticks = (
-                    0 if self.marker_length == opened_length else opened_length
-                )
-                if not self.inline_ticks:
-                    self._release_inline(output, literal=True)
-        elif self.fence is not None:
-            self.closing_fence = (
-                self.marker_at_line_start
-                and self.marker == self.fence[0]
-                and self.marker_length >= self.fence[1]
-            )
-        elif self.marker_at_line_start and self.marker_length >= 3:
-            self.inline_start = len(self.markdown) - self.marker_length
-            self.fence = (self.marker, self.marker_length)
-            self.fence_header = True
-            self.fence_pending = (
-                (self.inline_pending, len(self.inline_pending) - self.marker_length)
-                if self.inline_pending is not None
-                else None
-            )
-        elif self.inline_ticks:
-            if self.marker == "`" and self.marker_length == self.inline_ticks:
-                self.inline_ticks = 0
+                self._release_inline(output, literal=False)
+                self._finish_marker(output)
+            else:
                 self._release_inline(output, literal=True)
-        elif self.marker == "`":
-            self.inline_start = len(self.markdown) - self.marker_length
-            self.inline_ticks = self.marker_length
-        self.marker = ""
-        self.marker_length = 0
+            self.fence_header = False
+        if self.closing_fence or (not self.fence and (self.at_line_start or block_end)):
+            self.fence = None
+            self.inline_ticks = 0
+            self._release_inline(output, literal=False)
+        if self.thought is not None:
+            return
+
+        self._emit(raw, output)
+        self.markdown.append(raw)
+        if (
+            self.inline_ticks
+            or (self.indented_line and not self.at_line_start)
+            or (self.code_line and not self.fence)
+        ):
+            self.needs_block_check = True
+        self.paragraph = (
+            None
+            if self.at_line_start
+            or self.indented_line
+            or self.closing_fence
+            or self.fence
+            else paragraph
+        )
+        # 行尾未配对引号中的开标签按本行缩进参与嵌套。
+        if self.quoted_opens:
+            self.open_indents.extend([self.line_indent] * self.quoted_opens)
+        self._start_line()
 
     def _write_plain(self, text: str, output: list[str]) -> None:
-        for char in text:
-            if self.depth:
-                continue
-            if char in "`~":
-                self.code_syntax_seen = True
-            block_end = False
-            if char == "\n":
-                block_end, paragraph = _root_line_state(
-                    "".join(self.line), self.paragraph
-                )
-                block_end = block_end or self.closing_fence
-            if self.indented_line:
-                pass
-            elif char in "`~" and not (
-                char == "`"
-                and self.backslashes % 2
-                and not self.inline_ticks
-                and self.fence is None
-            ):
-                if self.marker == char:
-                    self.marker_length += 1
-                else:
-                    self._finish_marker(output)
-                    self.marker = char
-                    self.marker_length = 1
-                    self.marker_at_line_start = (
-                        self.line_indent is not None and self.line_indent <= 3
-                    )
-            else:
+        if self.thought is not None:
+            self.thought._write_plain(text, [])
+            self._hide(len(text), output)
+            return
+        if self.indented_close and not text.isspace():
+            self.indented_close = False
+        if self.after_thought is not None:
+            rest = text if _FENCE_RE.match(text) else text.lstrip(" \t")
+            self._hide(len(text) - len(rest), output)
+            if not rest:
+                return
+            self.after_thought = None
+            text = rest
+
+        for part in _PLAIN_PART_RE.finditer(text):
+            raw = part[0]
+            char = raw[0]
+            if self.marker and self.marker != char:
                 self._finish_marker(output)
-                if char == "\n":
-                    if self.fence_header:
-                        self.fence_header = False
-                        self.inline_ticks = 0
-                        if self.fence_pending is None:
-                            self._release_inline(output, literal=True)
-                        else:
-                            # 围栏中断前一段未闭合的行内代码，先按正文处理其待定标签。
-                            pending, start = self.fence_pending
-                            self.fence_pending = None
-                            header = "".join(pending[start:])
-                            self.inline_pending = pending[:start]
-                            fence, self.fence = self.fence, None
-                            self._release_inline(output, literal=False)
-                            if not self.depth:
-                                output.append(header)
-                                self.markdown.extend(header)
-                                self.fence = fence
-                    if self.closing_fence:
-                        self.fence = None
-                    if self.fence is None and (
-                        self.line_indent is not None or block_end
-                    ):
-                        self.inline_ticks = 0
-                        self._release_inline(output, literal=False)
-                elif not char.isspace():
-                    self.closing_fence = False
-            if self.depth:
-                continue
-            (self.inline_pending if self.inline_pending is not None else output).append(
-                char
-            )
-            self.markdown.append(char)
-            if char == "\n":
-                self.paragraph = (
-                    None
-                    if self.indented_line
-                    or self.fence is not None
-                    or self.closing_fence
-                    else paragraph
+            if self.marker:
+                self.marker_length += len(raw)
+            elif (
+                char in "`~"
+                and (not self.indented_line or self.open_indents)
+                and (not self.escaped or char == "~" or self.inline_ticks or self.fence)
+            ):
+                self.marker = char
+                self.marker_length = len(raw)
+                self.marker_at_line_start = self.at_line_start and (
+                    self.line_indent < _CODE_INDENT or bool(self.open_indents)
                 )
-                self.indent_allowed = (
-                    self.line_indent is not None
-                    or self.indented_line
-                    or self.closing_fence
-                    or block_end
-                )
-                self.line.clear()
-                self.indented_line = False
-                self.line_indent = 0
+            elif not raw.isspace():
                 self.closing_fence = False
-            elif char in " \t" and self.line_indent is not None:
-                self.line_indent += 1 if char == " " else 4
-                if (
-                    self.indent_allowed
-                    and self.line_indent >= 4
-                    and self.fence is None
+            if char in "\r\n" and self.thought is None:
+                self.escaped = False
+                if char == "\n" and self.markdown and self.markdown[-1] == "\r":
+                    self._emit(raw, output)
+                    self.markdown.append(raw)
+                    self.line_start += 1
+                else:
+                    self._newline(raw, output)
+                if self.thought is None:
+                    continue
+            if self.thought is not None:
+                self._write_plain(text[part.start() :], output)
+                return
+            if self.at_line_start and char in " \t":
+                offset = self.line_indent % _CODE_INDENT
+                self.line_indent += (
+                    len((" " * offset + raw).expandtabs(_CODE_INDENT)) - offset
+                )
+                self.indented_line = (
+                    self.paragraph is None
+                    and self.line_indent >= _CODE_INDENT
+                    and not self.fence
                     and not self.inline_ticks
+                )
+            else:
+                self.at_line_start = False
+            if self.open_indents and char in "\"'" and not self.escaped:
+                if char == self.code_quote:
+                    self.code_quote = ""
+                    self.quoted_opens = 0
+                elif not self.code_quote and (
+                    char == '"' or _STRING_PREFIX_RE.search("".join(self.markdown[-3:]))
                 ):
-                    self.indented_line = True
-            elif char != "\r":
-                self.line_indent = None
-            if char != "\n":
-                self.line.append(char)
-            self.backslashes = self.backslashes + 1 if char == "\\" else 0
+                    self.code_quote = char
+            self.escaped = char == "\\" and not self.escaped
+            self._emit(raw, output)
+            self.markdown.extend(raw)
 
-    @staticmethod
-    def _possible_tag(value: str) -> bool:
-        value = value.casefold()
-        return any(
-            prefix.startswith(value) or value.startswith(prefix)
-            for prefix in ("<think", "</think")
-        )
+    def _handle_tag(
+        self, tag: re.Match[str], output: list[str], complete_inline: bool
+    ) -> None:
+        candidate = tag[0]
+        closing = bool(tag["close"])
+        scanner = self.thought or self
+        if self.thought:
+            scanner._finish_marker([])
+        elif not closing and self.needs_block_check and not self.code_line:
+            line = "".join(self.markdown[self.line_start :])
+            if line.rstrip(" \t").endswith(("```", "~~~")):
+                # 闭围栏紧邻思考标签时，较短的内层围栏仍属于代码。
+                prefix = "".join(self.markdown)
+                if any(
+                    kind == "fence" and end == len(prefix)
+                    for kind, _, end, _ in _markdown_blocks(prefix + "\n")
+                ):
+                    output.append(self.end_block())
 
-    def _finish_tag(self, output: list[str], *, complete_inline: bool = False) -> None:
-        candidate, self.tag = self.tag, ""
-        match = _THINKING_TAG_RE.fullmatch(candidate)
-        if match is None:
+        if scanner._tag_in_code(tag, complete_inline):
             self._write_plain(candidate, output)
             return
-
-        closing = bool(match.group("close"))
-        selfclosing = bool(match.group("selfclose"))
-        if self.depth:
-            if not selfclosing:
-                self.depth += -1 if closing else 1
+        if self.indented_close and not closing:
+            self.pending_answer = []
+            self.indented_close = False
+        self._hide(len(candidate), output)
+        if tag["selfclose"]:
             return
-        if selfclosing:
-            return
-        line = "".join(self.line)
-        if (
-            (self.paragraph is not False or not self.code_syntax_seen)
-            and not (
-                line.startswith(("    ", "\t"))
-                or _CONTAINER_CODE_INDENT_RE.match(line)
-            )
-            and not self.inline_ticks
-            and not self.fence_header
-            and self.fence is None
-            and not self.indented_line
-            and self.inline_pending is None
-        ):
-            # 没有任何代码/围栏上下文时无需重扫整段 Markdown；重复的
-            # </think> 曾在这里退化成 O(n²) 的全文解析。
+        if not self.thought:
             if not closing:
-                self.depth = 1
+                # 连续思考块中的缩进由新块按原文解析。
+                self.after_thought = None
+                self.thought = _ThinkingFilter(outer_tag=tag["name"])
+            elif self.pending_answer is not None:
+                if self.mask:
+                    output.append(self.mask * sum(map(len, self.pending_answer)))
+                self.pending_answer = None
             return
 
-        # 同一行内尚未闭合的反引号仍由待确认缓冲处理，块解析只处理跨行或缩进。
-        inline_line = (
-            self.inline_ticks
-            and not self.fence_header
-            and not self.indented_line
-            and "\n" not in self.markdown[self.inline_start :]
+        if not closing:
+            scanner.open_indents.append(scanner.line_indent)
+        else:
+            scanner.open_indents.pop()
+            if (
+                scanner.indented_example_tail
+                and len(scanner.open_indents) == 1
+                and re.fullmatch(scanner.outer_tag, tag["name"], re.IGNORECASE)
+                and scanner.line_start == len(scanner.markdown)
+                and re.match(
+                    scanner.indented_example_tail,
+                    _LINE_BREAK_RE.sub("\n", "".join(scanner.markdown)),
+                )
+            ):
+                # 等后续外层闭标签确认缩进块里的开标签是否为示例。
+                scanner.open_indents.pop()
+                self.pending_answer = []
+            scanner.indented_example_tail = ""
+        if scanner.open_indents:
+            scanner._reset_markdown()
+        else:
+            self.thought = None
+            self.after_thought = "" if self.at_line_start else None
+            self.indented_close = (
+                scanner.first_line
+                and scanner.indented_line
+                and self.pending_answer is None
+            )
+
+    def _code_literal(self, tag: re.Match[str]) -> bool:
+        if not (self.open_indents and self.indented_line):
+            if self.inline_pending is None:
+                self.inline_ticks = 0
+            return True
+        if self.inline_ticks or self.fence or self.container_fence:
+            return True
+        if self.code_quote:
+            if not tag["close"]:
+                self.quoted_opens += 1
+            elif self.quoted_opens:
+                self.quoted_opens -= 1
+            return True
+        # 缩进区也允许嵌套，更深处的闭标签仍是代码示例。
+        return (
+            not self.first_line
+            and bool(tag["close"])
+            and self.line_indent > self.open_indents[-1]
         )
-        if not inline_line:
+
+    def _tag_in_code(self, tag: re.Match[str], complete_inline: bool) -> bool:
+        if self.open_indents and tag["selfclose"]:
+            return False
+        candidate = tag[0]
+        if self.code_line and not _LINE_BREAK_RE.search(candidate):
+            return self._code_literal(tag)
+        # 已确认的顶层围栏只需等闭围栏，容器里的围栏仍逐行检查边界。
+        if self.fence and not self.fence_header and not self.needs_block_check:
+            return True
+
+        defer = not self.open_indents and not complete_inline
+        if (
+            self.code_line is None
+            and not self.needs_block_check
+            and (self.paragraph is not True or self.line_indent < _CODE_INDENT)
+        ):
+            line = "".join(self.markdown[self.line_start :])
+            self.needs_block_check = bool(_CODE_INDENT_HINT_RE.match(line))
+            if line[:1].isalpha():
+                self.code_line = False
+        if self.needs_block_check or self.fence or self.indented_line:
+            position = len(self.markdown)
             source = "".join(self.markdown) + candidate
-            block = next(
-                (
-                    (kind, start, root_start)
-                    for kind, start, end, root_start in _markdown_blocks(source)
-                    if start <= len(self.markdown) and end == len(source)
-                ),
-                None,
+            for kind, start, end, root in _markdown_blocks(source):
+                if start <= position < end and (end == len(source) or tag["close"]):
+                    break
+            else:
+                kind, start, root = None, 0, 0
+            # 只有顶层缩进参与思考嵌套，引用和列表内的缩进按整块示例保留。
+            self.indented_line = kind == "code_block" and bool(
+                _INDENTED_LINE_RE.match(source, root)
             )
-            code = block is not None and (
-                block[0] == "code_block"
-                or (block[0] == "fence" and "\n" in source[block[1] : -len(candidate)])
+            self.code_line = kind == "code_block" or (
+                kind == "fence" and start < self.line_start
             )
-            was_indented = self.indented_line
-            self.indented_line = block is not None and block[0] == "code_block"
-            if code:
+            if self.code_line or (kind == "fence" and self.open_indents):
+                literal = self._code_literal(tag)
+                if (
+                    not literal
+                    and len(self.open_indents) == 1
+                    and not tag["close"]
+                    and not self.at_line_start
+                    and 0 < start == self.line_start
+                ):
+                    # 仅行内示例可紧接顶格闭标签，独占一行的开标签按嵌套处理。
+                    blank_before = re.search(
+                        r"\n[ \t]*\n\Z", _LINE_BREAK_RE.sub("\n", source[:start])
+                    )
+                    tail = r"(?:[ \t][^\n]*)?" if blank_before else r"[ \t]*"
+                    gap = r"\n(?:[ \t]*\n)+ {0,3}(?:\S|\Z)"
+                    self.indented_example_tail = r"[ \t]*\n\Z|" + tail + gap
                 if self.inline_pending is None:
-                    _, block_start, root_start = block
-                    if "\n" in source[block_start : -len(candidate)]:
-                        first_end = source.find("\n", block_start) + 1
-                        last_start = source.rfind("\n") + 1
-                        del self.markdown[first_end:last_start]
-                    del self.markdown[:root_start]
-                    self.inline_ticks = 0
-                self._write_plain(candidate, output)
-                return
-            if block is None or block[0] != "fence":
+                    self._keep_block(source, start, root)
+                if self.code_line and kind == "fence" and start == root and self.fence:
+                    self.needs_block_check = False
+                return literal
+
+            self.needs_block_check = kind == "fence" and self.fence is not None
+            if kind != "fence":
                 self.fence = None
                 self.fence_header = False
-                self.fence_pending = None
-            if (
-                was_indented
-                and not complete_inline
-                and block is not None
-                and block[0] == "inline"
+            if kind == "inline" and (
+                self.open_indents or (defer and self.inline_pending is None)
             ):
-                tail = _INLINE_CODE_OPEN_TAIL_RE.search(source, block[1])
-                if tail is not None:
-                    self.inline_start = tail.start("code")
-                    self.inline_ticks = len(tail.group("fence"))
-        if self.inline_ticks or self.fence_header:
-            if self.inline_pending is None and not complete_inline:
-                self.inline_pending = []
-                self.inline_pending_start = len(self.markdown)
-            self._write_plain(candidate, output)
-        elif not closing:
-            self.depth = 1
+                # 仅重建当前段落的反引号，排除已结束的块和容器缩进。
+                content = source[start:position]
+                self.inline_ticks = 0
+                if "`" in content:
+                    for run in _TICK_RUN_RE.finditer(content):
+                        width = len(run[2])
+                        if not self.inline_ticks:
+                            self.inline_ticks = width - len(run[1]) % 2
+                            self.inline_start = (
+                                start - root + run.end() - self.inline_ticks
+                            )
+                        elif width == self.inline_ticks:
+                            self.inline_ticks = 0
+                    del self.markdown[:root]
+                    self.line_start -= root
+                else:
+                    self._keep_block(source, start, root)
+            elif kind == "inline" and complete_inline:
+                self._keep_block(source, start, root)
+            elif self.inline_start < start and not defer:
+                self.inline_ticks = 0
+
+        if not self.inline_ticks and not self.fence_header:
+            return False
+        if not self.fence_header and self.inline_start >= self.line_start:
+            self.code_line = False
+        if defer and self.inline_pending is None:
+            self.inline_pending = len(self.markdown)
+        return True
+
+    def _closed_inline(self, text: str) -> Iterator[re.Match[str]]:
+        if "`" not in text:
+            return
+        # 首个待定标签之前可能已有开反引号。只在同一 Markdown 块内配对。
+        offset = len(self.markdown)
+        source = "".join(self.markdown) + text
+        for kind, start, end, _ in _markdown_blocks(source):
+            if kind == "inline" and end > offset:
+                yield from _INLINE_CODE_RE.finditer(source, start, end)
 
     def feed(self, text: str, *, complete_inline: bool = False) -> str:
         output: list[str] = []
-        code_spans = iter(())
+        if self.after_thought:
+            text = self.after_thought + text
+            self.after_thought = ""
+        if self.tag:
+            self.tag.append(text)
+            # 名称已确定后，等遇到标签边界再拼接跨帧属性。
+            if (
+                not complete_inline
+                and len(self.tag[0]) >= _THINK_PREFIX_LIMIT
+                and "<" not in text
+                and ">" not in text
+            ):
+                return ""
+            text, self.tag = "".join(self.tag), []
         if complete_inline:
-            prefix = "".join(self.markdown)
-            blocks = _markdown_blocks(prefix + text)
-            code_spans = (
-                match
-                for match in _INLINE_CODE_RE.finditer(text)
-                if any(
-                    kind == "inline"
-                    and start <= len(prefix) + match.start("code")
-                    and len(prefix) + match.end() <= end
-                    for kind, start, end, _ in blocks
-                )
-            )
-        code_span = next(code_spans, None)
-        for index, char in enumerate(text):
-            while code_span is not None and index >= code_span.end():
-                code_span = next(code_spans, None)
-            if self.tag:
-                if char == "<":
-                    candidate, self.tag = self.tag, ""
-                    self._write_plain(candidate, output)
-                    self.tag = char
-                else:
-                    self.tag += char
-                    if char == ">":
-                        if complete_inline and (
-                            code_span is None or index < code_span.start("code")
-                        ):
-                            self.inline_ticks = 0
-                        self._finish_tag(output, complete_inline=complete_inline)
-                    elif len(self.tag) > 80 or not self._possible_tag(self.tag):
-                        candidate, self.tag = self.tag, ""
-                        self._write_plain(candidate, output)
-            elif char == "<":
+            offset = len(self.markdown)
+            spans = self._closed_inline(text)
+            span = next(spans, None)
+        pos = 0
+        while (start := text.find("<", pos)) >= 0:
+            if start > pos:
+                self._write_plain(text[pos:start], output)
+            if self.marker:
                 self._finish_marker(output)
-                self.backslashes = 0
-                self.closing_fence = False
-                self.tag = char
-            else:
-                self._write_plain(char, output)
+            self.escaped = False
+            self.closing_fence = False
+            tag = _THINKING_TAG_RE.match(text, start)
+            if tag is None:
+                # 未完成的标签留到下一帧。尾文中的残缺属性按正文处理，从下一个 < 继续。
+                if not complete_inline and (
+                    _THINK_TAG_TAIL_RE.match(text, start)
+                    or _THINK_PREFIX_RE.fullmatch(text, start)
+                ):
+                    self.tag = [text[start:]]
+                    break
+                self._write_plain("<", output)
+                pos = start + 1
+                continue
+
+            if complete_inline:
+                position = offset + start
+                while span is not None and position >= span.end():
+                    span = next(spans, None)
+                self.inline_ticks = (
+                    len(span["fence"]) if span and position >= span.start("code") else 0
+                )
+            self._handle_tag(tag, output, complete_inline)
+            pos = tag.end()
+        else:
+            tail = text[pos:]
+            # 围栏可能逐字到达，四列缩进已足以排除开围栏。
+            if (
+                self.after_thought is not None
+                and not complete_inline
+                and re.fullmatch(r"[ \t]+| {1,3}(?:`{1,2}|~{1,2})", tail)
+            ):
+                self.after_thought = tail[:_CODE_INDENT] if tail.isspace() else tail
+                self._hide(len(tail) - len(self.after_thought), output)
+            elif tail:
+                self._write_plain(tail, output)
         return "".join(output)
 
     def flush_pending(self) -> str:
-        output: list[str] = []
-        if self.tag:
-            candidate, self.tag = self.tag, ""
-            self._write_plain(candidate, output)
+        output = []
+        if self.tag or self.after_thought:
+            output.append(self.feed("", complete_inline=True))
         self._finish_marker(output)
         if self.fence_header:
             self.fence = None
             self.fence_header = False
-            self.fence_pending = None
         self.inline_ticks = 0
-        if self.inline_pending is not None:
-            self._release_inline(output, literal=False)
+        self._release_inline(output, literal=False)
         return "".join(output)
 
+    def end_block(self) -> str:
+        # 思考和半个标签可跨帧，正文的 Markdown 到此结束。
+        tag, self.tag = self.tag, []
+        output = self.flush_pending()
+        self.tag = tag
+        self._reset_markdown()
+        return output
+
     def finish(self) -> str:
-        output = [self.flush_pending()]
-        self.depth = 0
-        return "".join(output)
+        output = self.flush_pending()
+        self.thought = None
+        if self.pending_answer is not None:
+            output += "".join(self.pending_answer)
+            self.pending_answer = None
+        return output
 
 
 BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
@@ -459,114 +667,148 @@ BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
     ("【", "】"),
     ("[", "]"),
 )
+_CLOSING_BRACKETS = dict(BRACKET_PAIRS)
+_OPEN_BRACKET_RE = re.compile("[" + re.escape("".join(_CLOSING_BRACKETS)) + "]")
 STRONG_BOUNDARY_MARKS = "。？！~…!?"
 WEAK_BOUNDARY_MARKS = "，,；;、 "
+_CLOSING_BOUNDARY_MARKS = "”’」』）】》〉〕］｝)]}"
+_BOUNDARY_PERIODS_RE = re.compile(r"(?<=\S)。+")
 # 只从数字串起点扫描，避免纯数字长串在每个位置重复回溯。
 _NUMBER_RE = re.compile(r"(?<!\d)(?:\d+(?:[.,:：]\d+)*|\.\d+)")
+_DRIVE_LETTER = r"(?<![A-Za-z0-9_])[A-Za-z]"
+_FILE_EXTENSION = r"\.[\w-]+"
+# 扩展名只取 ASCII，避免吞掉后续中文。报告(1).pdf 中的括号也属于文件名。
+_ASCII_EXTENSION_RE = re.compile(rf"(?a:{_FILE_EXTENSION})")
+# 正文紧贴文件名时一起核对，边界不明时回退到本地分段。
+_FILENAME_STEM_RE = re.compile(r"(?<![\w-])[\w-]++(?:\.[0-9]++)?(?=\.[0-9]*[A-Za-z])")
+_FILENAME_NOTE = r"[ \u3000]*+[\w-][\w. \u3000-]*+"
+_PAREN_FILENAME_RE = re.compile(
+    rf"(?<![\w-])[\w-]++(?:[ \u3000]*+(?:\({_FILENAME_NOTE}\)|（{_FILENAME_NOTE}）))++"
+    rf"{_ASCII_EXTENSION_RE.pattern}"
+)
+_FILENAME_BOUNDARY_RE = re.compile(
+    rf"(?<=[\w-])(?={_FILE_EXTENSION})|(?<=[\w-]\.)(?=[\w-])"
+    r"|(?<=[/\\])(?=\.\w)|(?<=[/\\]\.)(?=\w)"
+    r"|(?<=\.)(?=\.?[/\\])"
+    rf"|(?<={_DRIVE_LETTER})(?=:[/\\])|(?<={_DRIVE_LETTER}:)(?=[/\\])"
+    # 单个点可能是 .5 或 .flower 的开头，连续句点仍按段尾标点清理。
+    r"|(?<=\.)(?<!\.\.)(?=\w)"
+)
+# 硬切还要保留词内冒号和段尾逗号，模型可在这些标点处分段。
+_HARD_CUT_BOUNDARY_RE = re.compile(
+    _FILENAME_BOUNDARY_RE.pattern
+    + r"|(?<=[\w-])(?=[:：][\w-])|(?<=[\w-][,:：])(?=[\w-])"
+)
 SENTENCE_BOUNDARY_RE = re.compile(
     rf"[^{re.escape(STRONG_BOUNDARY_MARKS)}\n]+[{re.escape(STRONG_BOUNDARY_MARKS)}]*",
 )
 
 
-_VARIATION_SELECTORS = frozenset({"\ufe0e", "\ufe0f"})
-_DOTFILE_RE = re.compile(r"\.[\w][\w.\-]*")
+_VARIATION_SELECTORS = "\ufe0e\ufe0f"
+# 聊天中常用作空格的韩文填充符和空白盲文，Unicode 将它们归为字母或符号。
+_BLANK_FILLERS = "\u3164\uffa0\u2800"
+# 图片、相对路径、小数和 dotfile 的前缀属于正文。
+_HEAD_CONTENT_RE = re.compile(r"!\[|\.{1,2}[/\\]|\.\w|" + _NUMBER_RE.pattern)
 
 
 def _clean_transparent(char: str) -> bool:
     """Whitespace and non-printing marks that may sit between removable marks."""
-    return char.isspace() or unicodedata.category(char) in {"Cf", "Mn", "Me"}
+    return (
+        char.isspace()
+        or char in _BLANK_FILLERS
+        or unicodedata.category(char) in {"Cf", "Mn", "Me"}
+    )
 
 
-def _mark_entries(marks: Any) -> tuple[str, ...]:
-    entries = getattr(marks, "entries", None)
-    if entries is None:
-        entries = tuple(marks)
-    unique = tuple(dict.fromkeys(entry for entry in entries if entry))
-    return tuple(sorted(unique, key=len, reverse=True))
+def _mark_entries(marks: Marks) -> tuple[str, ...]:
+    return tuple(sorted(dict.fromkeys(filter(None, marks)), key=len, reverse=True))
 
 
-def _head_mark_end(text: str, index: int, entries: tuple[str, ...]) -> int:
+def _crossing_mark(
+    text: str, start: int, cut: int, marks: tuple[str, ...]
+) -> tuple[int, str] | None:
+    """只匹配切点两侧都有字符的完整清理项。"""
+    for mark in marks:
+        reach = len(mark) - 1
+        pos = text.find(mark, max(start, cut - reach), cut + reach)
+        if pos >= 0:
+            return pos, mark
+    return None
+
+
+def _tail_entry_start(
+    text: str, end: int, entries: tuple[str, ...], limit: int
+) -> int | None:
     for entry in entries:
-        if text.startswith(entry, index):
-            end = index + len(entry)
-            # VS16 belongs to the symbol before it; consume it with the mark.
-            while end < len(text) and text[end] in _VARIATION_SELECTORS:
-                end += 1
-            return end
-    return index
+        if text.endswith(entry, limit, end):
+            return end - len(entry)
+    return None
 
 
-def _tail_mark_start(text: str, end: int, entries: tuple[str, ...]) -> int:
-    for entry in entries:
-        start = end - len(entry)
-        if start >= 0 and text.startswith(entry, start):
-            return start
-    trimmed = end
-    while trimmed > 0 and text[trimmed - 1] in _VARIATION_SELECTORS:
-        trimmed -= 1
-    if trimmed != end:
-        for entry in entries:
-            start = trimmed - len(entry)
-            if start >= 0 and text.startswith(entry, start):
-                return start
-    return end
-
-
-def _remove_tail_marks(tail: str, entries: tuple[str, ...]) -> str:
+def _scan_tail(
+    text: str, entries: tuple[str, ...], protected_prefix: int = 0
+) -> tuple[int, str]:
+    """从右端最长匹配，返回清理区间的起点和其中应保留的间隔。"""
+    entries = tuple(entry for entry in entries if not _clean_transparent(entry[0]))
     kept: list[str] = []
-    index = 0
-    while index < len(tail):
-        char = tail[index]
-        if char.isspace() or unicodedata.category(char) in {"Cf", "Mn", "Me"}:
-            kept.append(char)
-            index += 1
+    start = last_match = len(text)
+    while start > protected_prefix:
+        mark_start = _tail_entry_start(text, start, entries, protected_prefix)
+        # 先匹配含变体选择符的完整条目，一串选择符只整体跳过一次。
+        if mark_start is None and (
+            start == last_match or text[start] not in _VARIATION_SELECTORS
+        ):
+            end = start
+            while end > protected_prefix and text[end - 1] in _VARIATION_SELECTORS:
+                end -= 1
+            if end < start:
+                mark_start = _tail_entry_start(text, end, entries, protected_prefix)
+        if mark_start is not None:
+            if start < last_match:
+                kept.append(text[start:last_match].lstrip(_VARIATION_SELECTORS))
+            start = last_match = mark_start
             continue
-        matched = next(
-            (entry for entry in entries if tail.startswith(entry, index)),
-            None,
-        )
-        if matched is None:
-            kept.append(char)
-            index += 1
+        if _clean_transparent(text[start - 1]):
+            start -= 1
             continue
-        index += len(matched)
-        while index < len(tail) and tail[index] in _VARIATION_SELECTORS:
-            index += 1
-    return "".join(kept)
+        break
+    if last_match == len(text):
+        return last_match, ""
+    return start, text[start:last_match] + "".join(reversed(kept))
 
 
 def _protected_tail_prefix(
     text: str,
     spans: list[tuple[int, int]],
-    marks: str,
+    marks: Marks,
 ) -> int:
-    """Last protected offset, allowing a sentence period after a bare URL."""
+    """Last protected offset, allowing sentence punctuation after a table or URL."""
     if not spans:
         return 0
-    start, end = max(spans, key=lambda span: span[1])
-    entries = _mark_entries(marks)
-    trimmed = end
-    while trimmed > start:
-        mark_start = _tail_mark_start(text, trimmed, entries)
-        if mark_start != trimmed:
-            trimmed = mark_start
-            continue
-        if _clean_transparent(text[trimmed - 1]):
-            trimmed -= 1
-            continue
-        break
-    if trimmed == end:
+    start, end = spans[-1]
+    atom = text[start:end]
+    trimmed, _ = _scan_tail(atom, _mark_entries(marks))
+    if trimmed == len(atom):
         return end
-    if text[start:trimmed].rstrip().endswith("|"):
-        # A closed table row followed by punctuation outside the last pipe.
-        return trimmed
-    url_text = text[start:end]
-    if set(text[trimmed:end].strip()) <= {"."} and _url_spans(url_text) == [
-        (0, len(url_text))
-    ]:
-        # "https://example.com/path." at message end: the final full stop is prose.
-        return trimmed
-    return end
+    if re.match(r" {0,3}\|", atom):
+        rows = atom[:trimmed].rstrip().split("\n")
+        # 流式帧可能停在单元格开头，末行竖线未齐时标点仍在表内。
+        if rows[-1].endswith("|") and rows[-1].count("|") >= rows[0].count("|"):
+            return start + trimmed
+        return end
+    if _url_spans(atom) != [(0, len(atom))]:
+        return end
+    if not atom[trimmed:].strip("."):
+        return start + trimmed
+    # 只放开填充空白后的句末逗号和句点，链接内部的填充字符仍属于路径。
+    protected_end = end
+    for index in reversed(range(start + trimmed, end)):
+        char = text[index]
+        if char in _BLANK_FILLERS:
+            protected_end = index + 1
+        elif char not in ".," and not _clean_transparent(char):
+            break
+    return protected_end
 
 
 def has_visible_text(text: str) -> bool:
@@ -574,102 +816,92 @@ def has_visible_text(text: str) -> bool:
     return any(char.isprintable() and not _clean_transparent(char) for char in text)
 
 
-def clean_segment_head(text: str, marks: str = DEFAULT_HEAD_CLEAN_MARKS) -> str:
+def clean_segment_head(
+    text: str,
+    marks: Marks = DEFAULT_HEAD_CLEAN_MARKS,
+    *,
+    protected_start: int | None = None,
+    keep_spaces: bool = False,
+) -> str:
     entries = _mark_entries(marks)
     start = 0
     while start < len(text) and _clean_transparent(text[start]):
         start += 1
+    if protected_start is None:
+        if not text.startswith(entries, start):
+            return text
+        spans = mask_uncuttable_spans(text, open_tails=True)
+        protected_start = spans[0][0] if spans else len(text)
+    limit = min(protected_start, len(text))
     end = start
-    while end < len(text):
+    while end < limit:
         if _clean_transparent(text[end]):
             end += 1
             continue
-        next_end = _head_mark_end(text, end, entries)
-        if next_end == end:
+        mark = next((m for m in entries if text.startswith(m, end, limit)), None)
+        if not mark or _HEAD_CONTENT_RE.match(text, end):
             break
-        # 图片标记、相对路径前缀、小数点和 dotfile 属于内容。
-        if (
-            text.startswith(("![", "./", "../", ".\\", "..\\"), end)
-            or _NUMBER_RE.match(text, end)
-            or (text[end] == "." and _DOTFILE_RE.match(text, end))
-        ):
-            break
-        end = next_end
+        end += len(mark)
     if end == start:
         return text
-    protected_start = min(
-        (begin for begin, _ in mask_uncuttable_spans(text, open_tails=True)),
-        default=len(text),
-    )
-    end = max(start, min(end, protected_start))
-    # 格式字符可以夹在待清理符号之间，保留它们的方向和连接语义。
-    formatting = "".join(
-        char for char in text[start:end] if unicodedata.category(char) == "Cf"
-    )
-    return text[:start] + formatting + text[end:]
+    # 流式续段保留词间空白，换行后的缩进始终保留。
+    formatting = []
+    for char in text[start:end]:
+        if char in "\r\n":
+            keep_spaces = True
+        if unicodedata.category(char) == "Cf" or (keep_spaces and char.isspace()):
+            formatting.append(char)
+    return text[:start] + "".join(formatting) + text[end:]
 
 
 def clean_segment_tail(
     text: str,
-    marks: str = DEFAULT_TAIL_CLEAN_MARKS,
+    marks: Marks = DEFAULT_TAIL_CLEAN_MARKS,
     *,
     protected_prefix: int | None = None,
 ) -> str:
     entries = _mark_entries(marks)
-    start = len(text)
-    found = False
-    while start:
-        mark_start = _tail_mark_start(text, start, entries)
-        if mark_start != start:
-            start = mark_start
-            found = True
-            continue
-        if _clean_transparent(text[start - 1]):
-            start -= 1
-            continue
-        break
-    if not found:
-        return text
-    # 清理不能越过最后一个代码或链接的边界，例如 URL 的分号后紧跟中文逗号。
-    if protected_prefix is None:
-        protected_prefix = _protected_tail_prefix(
-            text, mask_uncuttable_spans(text, open_tails=True), marks
-        )
+    start, kept = _scan_tail(text, entries, protected_prefix or 0)
+    if protected_prefix is None and start < len(text):
+        spans = mask_uncuttable_spans(text, open_tails=True)
+        if spans and spans[-1][1] > start:
+            # 仅当匹配跨进代码或链接，才在保护区外重选完整条目。
+            limit = _protected_tail_prefix(text, spans, marks)
+            if start < limit:
+                start, kept = _scan_tail(text, entries, limit)
     # 流式平台会拼接各段，换行和缩进仍须保留。
-    start = max(start, protected_prefix)
-    return text[:start] + _remove_tail_marks(text[start:], entries)
+    return text[:start] + kept
 
 
-def _strip_single_trailing_period(text: str) -> str:
-    """Only strip exactly one trailing '。', preserving intentional repetition like '。。。'."""
-    if text.endswith("。") and not text.endswith("。。"):
-        return text[:-1]
-    return text
-
-
-def _strip_trailing_periods(segments: list[str]) -> list[str]:
-    """最终每条消息只去一个句末「。」。
-
-    必须在 cap_segments 合并之后做：合并进来的句子在消息中间，那里的句号是内容。
-    """
-    stripped = [_strip_single_trailing_period(segment) for segment in segments]
-    # 段本身就是「。」时去句号会得到空串：补发会对空串各发一条消息，直接滤掉。
-    return [segment for segment in stripped if segment]
+def _strip_single_trailing_period(
+    text: str, start: int = 0, end: int | None = None
+) -> str:
+    """按原文判断段尾，硬切可能把连续句号拆到不同段。"""
+    if end is None:
+        end = len(text)
+    if (
+        text.endswith("。", 0, end)
+        and not text.endswith("。。", 0, end)
+        and not text.startswith("。", end)
+    ):
+        end -= 1
+    return text[start:end]
 
 
 # 尾部不能用 \S+：中文不加空格，URL 后面的句读符和整段正文会被当成 URL 一起
 # 遮掉，那一行就再也切不动。中文若紧贴 URL（无句读/空白）则一起被遮，不切也不丢字。
-_URL_RE = re.compile(
-    # scheme 部分必须限长:无空格长串(长 base64、哈希、单行英文)下 `*` 会在
-    # 每个起始位置回溯到串尾,退化成平方(实测 8 万字符 9.8s)。
-    # 私用区占位符必须排除：三趟遮罩串行，后一趟把前一趟的占位符吞进原子后，
-    # 还原时内层占位符会被当普通字符发出去，那段原文随之丢失。
-    # ASCII 右括号也必须排除：不排除时 URL 原子会把链接/句子的闭括号连同紧邻中文
-    # 一起吞掉，括号 stage 就看不到那对括号。代价是 URL 里合法的 ")" 被截断，
-    # 闭括号留在正文里（内容不丢，只是可能少切一刀），这个取舍可以接受。
-    r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://"
-    r"[^\s<>\"'\u3000-\u303f\uff00-\uffef\ue000-\ue001)]+",
+_URL_SCHEME_MAX_CHARS = 32
+_URL_SCHEME_EXTRA = r"0-9+.\-"
+_URL_SCHEME_CHAR = rf"[A-Za-z{_URL_SCHEME_EXTRA}]"
+_URL_SCHEME = rf"[A-Za-z]{_URL_SCHEME_CHAR}{{0,{_URL_SCHEME_MAX_CHARS - 1}}}"
+# 流式预判从连续串的首个字母开始，避免把长英文串的末尾反复当成新协议。
+_URL_SCHEME_PREFIX_RE = re.compile(
+    rf"(?<!{_URL_SCHEME_CHAR})[{_URL_SCHEME_EXTRA}]*"
+    rf"(?P<name>{_URL_SCHEME})(?P<delimiter>://|(?::/?)?\Z)"
 )
+# 右括号由 _url_spans 按路径内的左括号配平，外层括号留给分段。
+_URL_TAIL_RE = re.compile(r"[^\s<>\"'\u3000-\u303f\uff00-\uffef\ue000-\ue001)]+")
+_URL_RE = re.compile(_URL_SCHEME + "://" + _URL_TAIL_RE.pattern)
 _URL_MASK_RE = re.compile("\ue000(\\d+)\ue001")
 # 围栏代码块整块不可切：行 stage 会逐行拆开并 strip 掉缩进，括号 stage 会把代码里的
 # () 当成结构拆开。未闭合的围栏按「到文本末尾」处理。
@@ -700,136 +932,119 @@ _TABLE_RE = re.compile(
 
 # 行内代码以相同长度的反引号包裹，可跨段内换行；空行结束当前段落。
 # 转义只影响开标记的首个反引号；代码内的反斜杠不能转义闭标记。
-_BACKTICK_PREFIX = r"(?<![\\`])(?:\\\\)*(?:\\`)?"
-_INLINE_CODE_RE = re.compile(
-    _BACKTICK_PREFIX + r"(?P<code>(?P<fence>`+)(?!`)"
-    r"(?:(?!(?<!`)(?P=fence)(?!`)|\n[ \t\r]*\n)[^\ue000-\ue001])+?"
-    r"(?<!`)(?P=fence)(?!`))"
+_INLINE_CODE_END = r"(?<!`)(?P=fence)(?!`)"
+_INLINE_CODE = (
+    r"(?<![\\`])(?:\\\\)*(?:\\`)?(?P<code>(?P<fence>`+)(?!`)"
+    rf"(?:(?!{_INLINE_CODE_END}|\n[ \t\r]*\n)[^\ue000-\ue001])"
 )
+_INLINE_CODE_RE = re.compile(_INLINE_CODE + "+?" + _INLINE_CODE_END + ")")
+_INLINE_CODE_OPEN_TAIL_RE = re.compile(_INLINE_CODE + r"*\Z)")
+_INLINE_CODE_STREAM_RE = re.compile(_INLINE_CODE + rf"*(?:{_INLINE_CODE_END}|\Z))")
 
-# 流式专用：缓冲区末尾的段落还没收到闭合反引号，_INLINE_CODE_RE 匹配不到它，
-# 代码里的 ! ? 就成了切点。遮到缓冲区末尾当作未闭合单元——与围栏、表格尾部
-# 的 \Z 兜底同一思路。整段末尾没有闭合反引号时也会命中，这是刻意的：漏遮的
-# 代价是一条坏消息，误遮的代价只是这一次不切。
-_INLINE_CODE_OPEN_TAIL_RE = re.compile(
-    _BACKTICK_PREFIX + r"(?P<code>(?P<fence>`+)(?!`)"
-    r"(?:(?!(?<!`)(?P=fence)(?!`)|\n[ \t\r]*\n)[^\ue000-\ue001])*\Z)"
-)
-
-# 流式专用：缓冲区分两次到达的链接，两支分别对应「还没收到 `]`」与「还没收到 `)`」。
-# 只认这两种未闭合形态：正文里成对的 `[1]`、`[x]` 不匹配，否则它们后面的句号全成死区，
-# 切点丢光、退化成按字数硬切。
-_MD_LINK_OPEN_TAIL_RE = re.compile(
-    r"(?:\[[^\]\n]{0,200}\Z|\[[^\]\n]{0,200}\]\([^)\n]{0,300}\Z)"
-)
-# markdown 链接连 [] () 一起遮：只遮 URL 时括号 stage 仍会把链接拆成三截。
-# 两个字符类限长：满屏 "[" 时无界回溯会在每个起始位置吃到串尾（平方）。
-# 同样排除私用区占位符，理由见 _URL_RE。
-# 尾部那一支是 CommonMark 的标题链接：`[文档](url "标题")`。URL 后面的空白
-# 让它无法命中前面的分支，漏遮之后括号 stage 会把链接拆成两截。
-_MD_LINK_RE = re.compile(
-    r"\[[^\]\n\ue000-\ue001]{0,200}\]"
-    r"\([^)\s\ue000-\ue001]{0,2048}(?:\s+[^)\n\ue000-\ue001]{0,200})?\)"
-)
-
-# 长链接降级扫描的链接文本终止符：链接文本里不能有 "]"、换行或占位符。
-_LINK_TEXT_STOP_RE = re.compile(r"[\]\n\ue000\ue001]")
+# 平铺链接保留宽松匹配，含嵌套标签时以配平的真实右括号为准。
+_MD_LABEL = r"\[[^\]\n]{0,200}"
+_MD_LINK_RE = re.compile(_MD_LABEL + r"\]\([^)\s]{0,2048}(?:\s+[^)\n]{0,200})?\)")
+_MD_LINK_OPEN_TAIL_RE = re.compile(_MD_LABEL + r"(?:\]\([^)\n]{0,300})?\Z")
+_FOOTNOTE_RE = re.compile(r"\[\^\d+\]")
+# 图片从未转义的 ! 开始，成对的反斜杠仍属于前文。
+_LINK_BRACKET_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<image>!\[)|[\[\]\n]")
+# 标题两端的空白不计入长度，超限时在本地停止，避免反复搜到末行的右括号。
+_LINK_TITLE_RE = re.compile(r"[^\S\r\n]++[^)\r\n]{0,200}+[^\S\r\n]*+\)")
 
 
-def _markdown_link_end(text: str, start: int) -> int | None:
-    """Return the exclusive end of a Markdown link destination, balancing parens."""
+def _markdown_link_end(
+    text: str, start: int, ends: dict[int, int | None]
+) -> int | None:
+    """一次扫描记录各层链接的结束位置，未闭合的内层也只扫描一次。"""
+    if start in ends:
+        return ends[start]
+    max_chars = 20_000
     index = start
     depth = 0
-    limit = min(len(text), start + 20000)
+    limit = min(len(text), start + max_chars)
+    pending = {0: start}
+    end = None
     while index < limit:
         char = text[index]
-        if char in "\r\n\ue000\ue001":
-            return None
+        if char in "\r\n":
+            break
         if char == "\\":
             index += 2
             continue
         if char == "(":
             depth += 1
-            index += 1
-            continue
-        if char == ")":
+            if text[index - 1] == "]":
+                # 外层失败后还会尝试内层，每个候选从自己的起点计算长度上限。
+                pending[depth] = index + 1
+                limit = min(len(text), index + 1 + max_chars)
+        elif char == ")":
             if depth == 0:
-                return index + 1
+                end = index + 1
+                break
+            if depth in pending:
+                inner = pending.pop(depth)
+                ends[inner] = index + 1 if index - inner < max_chars else None
             depth -= 1
-            index += 1
-            continue
-        if char.isspace():
-            close = text.find(")", index)
-            if close < 0:
-                return None
-            title = text[index:close]
-            if len(title.strip()) > 200 or any(
-                char in title for char in "\r\n\ue000\ue001"
-            ):
-                return None
-            return close + 1
+        elif char.isspace():
+            if title := _LINK_TITLE_RE.match(text, index):
+                end = title.end()
+            break
         index += 1
-    return None
+
+    # 标题或非法字符会同时结束所有尚未闭合的候选。
+    for inner in pending.values():
+        ends[inner] = end if index - inner < max_chars else None
+    return ends[start]
 
 
-def _long_link_spans(text: str) -> list[tuple[int, int]]:
-    """补齐正则链接扫描漏掉的超长或带配平括号 URL 的 Markdown 链接区间。
-
-    提高 ``_MD_LINK_RE`` 的限长不可行（满屏 "[" 时无界回溯是平方），这里只用
-    单向游标：pos 只前进，每段文字至多被扫一次，整体线性。
-    """
-    if "](" not in text or "[" not in text:
+def _markdown_link_spans(text: str, open_tails: bool) -> list[tuple[int, int]]:
+    if not open_tails and "](" not in text and "[^" not in text:
         return []
 
+    # 标签不能跨行。按起点从外向内检查，外层未闭合时仍可保护内层链接。
     spans: list[tuple[int, int]] = []
-    pos = 0
-    while True:
-        close = text.find("](", pos)
-        if close < 0:
-            break
-        open_bracket = text.rfind("[", pos, close)
-        blocked = open_bracket < 0 or (
-            _LINK_TEXT_STOP_RE.search(text, open_bracket + 1, close) is not None
-        )
-        if blocked:
-            pos = close + 2
+    stack: list[int] = []
+    candidates: list[tuple[int, int]] = []
+    nested_labels = False
+    for match in _LINK_BRACKET_RE.finditer(text):
+        if match[0].endswith("["):
+            if stack:
+                nested_labels = True
+            stack.append(match.start("image") if match["image"] else match.start())
+        elif match[0] == "\n":
+            stack.clear()
+        elif stack:
+            # 帧尾的 ] 后面可能紧跟 (，先保留完整标签的起点。
+            if open_tails and match.end() == len(text):
+                break
+            start = stack.pop()
+            if text.startswith("(", match.end()):
+                candidates.append((start, match.end() + 1))
+            elif _FOOTNOTE_RE.fullmatch(text, start, match.end()):
+                spans.append((start, match.end()))
+
+    if not nested_labels:
+        spans.extend(m.span() for m in _MD_LINK_RE.finditer(text))
+        if open_tails:
+            spans.extend(m.span() for m in _MD_LINK_OPEN_TAIL_RE.finditer(text))
+
+    ends: dict[int, int | None] = {}
+    last_close = text.rfind(")")
+    skip_until = 0
+    for start, dest in sorted(candidates):
+        if start < skip_until or dest > last_close:
             continue
-        # URL 允许成对括号；不平衡或缺少收尾括号时跳到下一候选。
-        if ")" not in text[close + 2 :]:
-            break
-        link_end = _markdown_link_end(text, close + 2)
-        if link_end is None:
-            pos = close + 2
-            continue
-        spans.append((open_bracket, link_end))
-        pos = link_end
+        if end := _markdown_link_end(text, dest, ends):
+            spans.append((start, end))
+            skip_until = end
+    if open_tails:
+        if stack:
+            spans.append((stack[0], len(text)))
+        if candidates:
+            start, dest = candidates[-1]
+            if dest > text.rfind("\n") and _markdown_link_end(text, dest, ends) is None:
+                spans.append((start, len(text)))
     return spans
-
-
-def _long_open_link_tail_spans(text: str) -> list[tuple[int, int]]:
-    """Linear fallback for an unclosed trailing link beyond the bounded regexes."""
-    line_start = text.rfind("\n") + 1
-    line = text[line_start:]
-    close = line.rfind("](")
-    if close >= 0 and _markdown_link_end(line, close + 2) is None:
-        start = line.rfind("[", 0, close)
-        if start >= 0 and not any(
-            char in line[start:] for char in "\ue000\ue001"
-        ):
-            return [(line_start + start, len(text))]
-    if "]" not in line or line.endswith("]"):
-        # Label still arriving, or the closing "]" arrived before "(": wait for
-        # the next chunk instead of splitting inside the soon-to-be link.
-        end = len(line) - (1 if line.endswith("]") else 0)
-        start = line.rfind("[", 0, end)
-        if start >= 0 and not any(char in line[start:] for char in "\ue000\ue001"):
-            return [(line_start + start, len(text))]
-    return []
-
-
-_URL_TAIL_RE = re.compile(
-    r"[^\s<>\"'\u3000-\u303f\uff00-\uffef\ue000-\ue001)]+"
-)
 
 
 def _url_spans(text: str) -> list[tuple[int, int]]:
@@ -837,16 +1052,12 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for match in _URL_RE.finditer(text):
         start, end = match.span()
-        open_parens = match.group(0).count("(")
-        close_parens = 0
-        while end < len(text) and text[end] == ")":
-            if open_parens <= close_parens:
-                break
-            close_parens += 1
+        balance = text.count("(", start, end)
+        while balance and text.startswith(")", end):
+            balance -= 1
             end += 1
-            tail = _URL_TAIL_RE.match(text, end)
-            if tail is not None:
-                open_parens += tail.group(0).count("(")
+            if tail := _URL_TAIL_RE.match(text, end):
+                balance += text.count("(", end, tail.end())
                 end = tail.end()
         spans.append((start, end))
     return spans
@@ -871,9 +1082,18 @@ def mask_uncuttable_spans(
     也按整块处理，否则分块到达时切点会落进链接或反引号内部。本地原子替换、
     内容校验与流式边界共用此扫描。
     """
+    # 引用和列表内部也可能出现缩进代码，缩进标记要查全文。
+    code = any(mark in text for mark in ("`", "~~~", "    ", "\t"))
     spans: list[tuple[int, int]] = []
-    # 原文私用区字符不是占位符；扫描时等长替换，返回的索引仍指向原文。
-    marks = list(text.replace("\ue000", "x").replace("\ue001", "x"))
+    if ")." in text or "）." in text:
+        spans = [m.span() for m in _PAREN_FILENAME_RE.finditer(text)]
+    if not code and "|" not in text and "[" not in text and "://" not in text:
+        return spans
+
+    blocks = _markdown_blocks(text) if code else []
+    # 等长替换原文私用区字符，扫描时只有遮罩会用到这些码位。
+    text = text.replace("\ue000", "x").replace("\ue001", "x")
+    marks = list(text)
 
     def quote(start: int, end: int) -> None:
         if end < len(text):
@@ -885,104 +1105,53 @@ def mask_uncuttable_spans(
         spans.append((start, end))
         marks[start:end] = "\ue000" * (end - start)
 
-    blocks = _markdown_blocks(text)
     for kind, start, end, _ in blocks:
         if kind in {"fence", "code_block"}:
+            # 下一行只收到缩进时，换行仍可能在代码块内。
+            if open_tails and kind == "code_block" and text[end:].isspace():
+                end = len(text)
             quote(start, end)
-    for match in _TABLE_RE.finditer("".join(marks)):
-        quote(*match.span())
-    patterns = [_INLINE_CODE_RE]
-    if open_tails:
-        patterns.append(_INLINE_CODE_OPEN_TAIL_RE)
-    for pattern in patterns:
+    if "|" in text:
+        for match in _TABLE_RE.finditer("".join(marks)):
+            quote(*match.span())
+    if "`" in text:
         masked = "".join(marks)
+        tail = len(text) if open_tails else None
+        # 末行还没收齐时，后续反引号可能让开围栏变回上一行的行内代码。
+        if open_tails and blocks and blocks[-1][0] == "fence":
+            start = blocks[-1][1]
+            line = text[start:]
+            if "\n" not in line and line.lstrip().startswith("```"):
+                tail = start
         for kind, start, end, _ in blocks:
             if kind != "inline":
                 continue
-            if pattern is _INLINE_CODE_OPEN_TAIL_RE and end < len(text):
-                continue
+            # 从最早的开标记匹配，避免内层不同长度的反引号先配对。
+            pattern = _INLINE_CODE_STREAM_RE if end == tail else _INLINE_CODE_RE
             for match in pattern.finditer(masked, start, end):
-                quote(*match.span("code"))
-    masked_text = "".join(marks)
-    # 行内代码已经换成占位符；链接扫描时把它还原成普通填充字符（保留换行），
-    # 这样 ``[use `foo()`](url)`` 仍是一个完整链接，而不是只剩两侧括号。
-    link_scan = "".join(
-        ("\n" if char in "\r\n" else "x")
-        if masked_text[index] in "\ue000\ue001"
-        else masked_text[index]
-        for index, char in enumerate(text)
-    )
-    if _NESTED_OPEN_RE.search(link_scan):
-        for start, end in _bracket_link_spans(link_scan):
+                stop = len(text) if match.end() == tail else match.end()
+                quote(match.start("code"), stop)
+    if "[" in text:
+        # 链接标签可包含行内代码，遮住其中的括号并保留换行。
+        link_scan = text
+        if spans:
+            link_scan = "".join(
+                ("\n" if char in "\r\n" else "x") if mark == "\ue000" else char
+                for char, mark in zip(text, marks)
+            )
+        for start, end in _markdown_link_spans(link_scan, open_tails):
             quote(start, end)
-    else:
-        for match in _MD_LINK_RE.finditer(link_scan):
-            quote(*match.span())
-        if open_tails:
-            for match in _MD_LINK_OPEN_TAIL_RE.finditer(link_scan):
-                quote(*match.span())
-        for start, end in _long_link_spans(link_scan):
-            quote(start, end)
-    if open_tails:
-        for start, end in _long_open_link_tail_spans(link_scan):
-            quote(start, end)
-    for start, end in _url_spans("".join(marks)):
-        quote(start, end)
+    if "://" in text:
+        spans.extend(_url_spans("".join(marks) if spans else text))
     return _merge_spans(spans)
 
 
-# 链接文本里又出现 "["：外层链接的真实边界只有方括号平衡扫描判得出来，_MD_LINK_RE
-# 会在内层链接的 "](...)" 处收口。判定用 C 层正则，满屏 "[" 上逐字循环是平方。
-_NESTED_OPEN_RE = re.compile(r"\[[^\]\n\ue000\ue001]*\[")
-_BRACKET_RE = re.compile(r"[\[\]]")
+_MASK_ESCAPES = "\x00\ue002\ue003\ue004"
 
 
-def _bracket_link_spans(text: str) -> list[tuple[int, int]]:
-    """按方括号平衡返回正则收不住的 Markdown 链接区间。"""
-    opens: list[int] = []
-    close_of: dict[int, int] = {}
-    stack: list[int] = []
-    for match in _BRACKET_RE.finditer(text):
-        index = match.start()
-        if text[index] == "[":
-            stack.append(index)
-            opens.append(index)
-        elif stack:
-            close_of[stack.pop()] = index
-    if not close_of:
-        return []
-    spans: list[tuple[int, int]] = []
-    skip_until = 0
-    # opens 天然升序：外层先判，被吞掉的内层由 cursor 跳过
-    for start in opens:
-        if start < skip_until:
-            continue
-        close = close_of.get(start)
-        if close is None or close + 1 >= len(text) or text[close + 1] != "(":
-            continue
-        link_end = _markdown_link_end(text, close + 2)
-        if link_end is None:
-            continue
-        if (
-            text.find("\n", start, close) >= 0
-            or text.find("\ue000", start, close) >= 0
-            or text.find("\ue001", start, close) >= 0
-        ):
-            continue
-        spans.append((start, link_end))
-        skip_until = link_end
-    return spans
-
-
-def _mask_atoms(text: str, atoms: list[str]) -> str:
-    """将共享扫描识别出的原子换成不含标点的占位符。
-
-    半角 ? 与 ! 在 STRONG_BOUNDARY_MARKS 里，不保护就会把链接拆到两条消息。
-    行内代码同理：``a!=b`` 或 ``foo()`` 被切断后两条消息的反引号都不配对，
-    用户看到的是坏掉的 markdown。
-    atoms 由调用方持有：模型路径逐段遮罩时要共用同一份索引。
-    """
-
+def _mask_atoms(text: str, atoms: list[str], escape: str) -> str:
+    """先转义正文中的定界符，再用索引替换代码、表格和链接。"""
+    text = text.replace("\ue000", escape + "0").replace("\ue001", escape + "1")
     parts: list[str] = []
     cursor = 0
     for start, end in mask_uncuttable_spans(text):
@@ -996,60 +1165,22 @@ def _mask_atoms(text: str, atoms: list[str]) -> str:
     return "".join(parts)
 
 
-def _unmask_atoms(text: str, atoms: list[str]) -> str:
-    if not atoms:
-        return text
+def _unmask_atoms(text: str, atoms: list[str], escape: str) -> str:
+    def restore(match: re.Match[str]) -> str:
+        return atoms[int(match[1])]
 
-    def _restore(match: re.Match[str]) -> str:
-        return atoms[int(match.group(1))]
-
-    return _URL_MASK_RE.sub(_restore, text)
-
-
-def _pick_escape_char(texts: list[str]) -> str | None:
-    """Pick a character absent from the text so mask escapes stay unambiguous."""
-    used = set("".join(texts))
-    for char in ("\x00", "\ue002", "\ue003", "\ue004"):
-        if char not in used:
-            return char
-    return None
-
-
-def _escape_placeholder_chars(text: str, escape: str) -> str:
-    """遮罩前先把正文自带的占位符同形字符转义掉。
-
-    U+E000/U+E001 是占位符定界符，不转义的话还原阶段分不清「本函数写入的
-    占位符」与正文：正文的「U+E000 0 U+E001」会被替换成 atoms[0]。
-    """
-    return text.replace("\ue000", escape + "0").replace("\ue001", escape + "1")
-
-
-def _unescape_placeholder_chars(text: str, escape: str) -> str:
+    if atoms:
+        text = _URL_MASK_RE.sub(restore, text)
     return text.replace(escape + "0", "\ue000").replace(escape + "1", "\ue001")
-
-
-def _pick_segment_boundary_marker(texts: list[str], escape: str) -> str | None:
-    """Choose a private separator for model-array boundaries.
-
-    The separator lets masking see fenced blocks that span array elements while still
-    allowing bracket balancing to remove only the artificial boundary newline.
-    """
-    used = set("".join(texts))
-    for marker in ("\ufdd0", "\ufdd1", "\x01", "\x02"):
-        if marker not in used and marker != escape:
-            return marker
-    return None
 
 
 def _join_model_segments(segments: list[str], marker: str) -> str:
     """Join model array elements while preserving meaningful block boundaries."""
-    if not segments:
-        return ""
     pieces = [segments[0]]
     scanner = _ThinkingFilter()
-    scanner._write_plain(segments[0], [])
-    scanner._finish_marker([])
     for previous, current in pairwise(segments):
+        scanner._write_plain(pieces[-1], [])
+        scanner._finish_marker([])
         previous_is_table = previous.lstrip().startswith("|")
         link_boundary = previous.rstrip().endswith("]") and current.lstrip().startswith(
             "("
@@ -1061,8 +1192,6 @@ def _join_model_segments(segments: list[str], marker: str) -> str:
         else:
             separator = f"{marker}\n"
         pieces.append(separator + current)
-        scanner._write_plain(separator + current, [])
-        scanner._finish_marker([])
     return "".join(pieces)
 
 
@@ -1076,35 +1205,25 @@ STYLE_GUIDES = {
 def cap_segments(
     segments: list[str],
     *,
-    max_segments: int,
+    max_segments: int | None,
     joiner: str,
 ) -> list[str]:
-    """合并超出上限的尾部段。
-
-    `joiner` 必须是上游 stage 拆掉的分隔符：`_stage_lines` 按换行拆分并丢弃
-    分隔符，直接空串回并会把 markdown 列表/分步说明黏成一行。
-
-    尾部合并受单段长度上限约束：内容确实装不进 `max_segments` 段时，允许段数
-    超出配置值，而不是合并出一条超过平台上限的长消息。
-    """
-    if len(segments) <= max_segments:
-        return list(segments)
-    head = segments[: max_segments - 1]
-    tails: list[str] = []
-    group: list[str] = []
-    group_len = 0
-    for segment in segments[max_segments - 1 :]:
-        extra = len(segment) + (len(joiner) if group else 0)
-        if group and group_len + extra > MAX_SEGMENT_CHARS:
-            tails.append(joiner.join(group))
-            group = [joiner + segment]
-            group_len = extra
+    """按上游分隔符合并尾段，达到单段长度上限时另起一段。"""
+    if max_segments is None or len(segments) <= max_segments or not segments:
+        return segments
+    capped = segments[: max_segments - 1]
+    tail = iter(segments[max_segments - 1 :])
+    group = next(tail)
+    for segment in tail:
+        # 装不下时把分隔符带到下一段，逐段拼接仍可还原原文。
+        extra = joiner + segment
+        if len(group) + len(extra) > MAX_SEGMENT_CHARS:
+            capped.append(group)
+            group = extra
         else:
-            group.append(segment)
-            group_len += extra
-    if group:
-        tails.append(joiner.join(group))
-    return head + tails
+            group += extra
+    capped.append(group)
+    return capped
 
 
 def _placeholder_start_containing(text: str, boundary: int) -> int | None:
@@ -1112,34 +1231,24 @@ def _placeholder_start_containing(text: str, boundary: int) -> int | None:
     index = boundary
     while index > 0 and text[index - 1].isdigit():
         index -= 1
-    if index == 0 or text[index - 1] != "\ue000":
-        return None
-    digits_end = index
-    while digits_end < len(text) and text[digits_end].isdigit():
-        digits_end += 1
-    if (
-        digits_end > index
-        and digits_end < len(text)
-        and text[digits_end] == "\ue001"
-        and index <= boundary <= digits_end
-    ):
+    if index and _URL_MASK_RE.match(text, index - 1):
         return index - 1
     return None
 
 
-def _shift_boundary_off_grapheme(text: str, boundary: int) -> int:
+def _shift_boundary_off_grapheme(
+    text: str, boundary: int, *, masked: bool = False
+) -> int:
     """将切点移到组合字符或 emoji 之前；没有可用切点时返回 0。"""
     while 0 < boundary < len(text):
         previous, following = text[boundary - 1], text[boundary]
-        if previous in "\x00\ue002\ue003\ue004" and following in "01":
-            return boundary - 1
-        placeholder_start = (
-            _placeholder_start_containing(text, boundary)
-            if previous.isdigit() or following.isdigit()
-            else None
-        )
-        if placeholder_start is not None:
-            return placeholder_start
+        if masked:
+            if previous in _MASK_ESCAPES and following in "01":
+                return boundary - 1
+            if previous.isdigit() or following.isdigit():
+                placeholder_start = _placeholder_start_containing(text, boundary)
+                if placeholder_start is not None:
+                    return placeholder_start
         if (
             unicodedata.category(following).startswith("M")
             or following == "\u200d"
@@ -1161,429 +1270,410 @@ def _shift_boundary_off_grapheme(text: str, boundary: int) -> int:
     return boundary
 
 
-def split_oversized_segments(segments: list[str]) -> list[str]:
-    """硬切超长消息；能装进上限的链接、代码等原子保持完整。"""
-    result: list[str] = []
-    for segment in segments:
-        if len(segment) <= MAX_SEGMENT_CHARS:
-            result.append(segment)
-            continue
-
-        atoms: list[str] = []
-        escape = _pick_escape_char([segment])
-        if escape is None:
-            while segment:
-                boundary = (
-                    _shift_boundary_off_grapheme(
-                        segment, min(len(segment), MAX_SEGMENT_CHARS)
-                    )
-                    or MAX_SEGMENT_CHARS
-                )
-                result.append(segment[:boundary])
-                segment = segment[boundary:]
-            continue
-
-        masked = _mask_atoms(_escape_placeholder_chars(segment, escape), atoms)
-        # 超长原子本身无法保持完整又满足平台上限：只展开这些占位符，让后续
-        # 硬切保住长度上限与全部正文；其余原子仍按完整占位符保护。
-        for match in reversed(list(_URL_MASK_RE.finditer(masked))):
-            atom_index = int(match.group(1))
-            if len(atoms[atom_index]) > MAX_SEGMENT_CHARS:
-                masked = (
-                    masked[: match.start()] + atoms[atom_index] + masked[match.end() :]
-                )
-
-        protected = sorted(
-            [
-                *_URL_MASK_RE.finditer(masked),
-                *re.finditer(re.escape(escape) + r"[01]", masked),
-            ],
-            key=lambda match: match.start(),
-        )
-        chunk: list[str] = []
-        chunk_length = 0
-
-        def flush_chunk(
-            chunk: list[str] = chunk,
-            atoms: list[str] = atoms,
-            escape: str = escape,
-        ) -> None:
-            nonlocal chunk_length
-            if chunk:
-                masked_chunk = "".join(chunk)
-                restored = _unmask_atoms(masked_chunk, atoms)
-                result.append(_unescape_placeholder_chars(restored, escape))
-                chunk.clear()
-                chunk_length = 0
-
-        def append_plain(text: str, chunk: list[str] = chunk) -> None:
-            nonlocal chunk_length
-            while text:
-                available = MAX_SEGMENT_CHARS - chunk_length
-                if available == 0:
-                    flush_chunk()
-                    available = MAX_SEGMENT_CHARS
-                boundary = _shift_boundary_off_grapheme(text, min(len(text), available))
-                if boundary == 0 and chunk:
-                    flush_chunk()
-                    continue
-                # shortcut: 单个字形簇超过平台上限时按上限切分，保持发送可推进。
-                part = text[: boundary or available]
-                chunk.append(part)
-                chunk_length += len(part)
-                text = text[len(part) :]
-
-        cursor = 0
-        for match in protected:
-            append_plain(masked[cursor : match.start()])
-            token = match.group(0)
-            atom_match = _URL_MASK_RE.fullmatch(token)
-            token_length = len(atoms[int(atom_match.group(1))]) if atom_match else 1
-            if chunk_length and chunk_length + token_length > MAX_SEGMENT_CHARS:
-                flush_chunk()
-            chunk.append(token)
-            chunk_length += token_length
-            cursor = match.end()
-        append_plain(masked[cursor:])
-        flush_chunk()
-    return result
-
-
-def _clean_split_parts(
-    parts: list[str],
-    *,
-    head_clean_marks: str,
-    tail_clean_marks: str,
-) -> list[str]:
-    """Clean only boundaries introduced by ``split_oversized_segments``."""
-    full = "".join(parts)
-    boundaries: list[int] = []
-    offset = 0
-    for part in parts[:-1]:
-        offset += len(part)
-        boundaries.append(offset)
-    spans = mask_uncuttable_spans(full, open_tails=True)
-    numbers = [match.span() for match in _NUMBER_RE.finditer(full)]
-    unsafe: set[int] = set()
-    for boundary in boundaries:
-        if any(start < boundary < end for start, end in spans) or any(
-            start < boundary < end for start, end in numbers
-        ):
-            unsafe.add(boundary)
-            continue
-        left = full[boundary - 1]
-        right = full[boundary]
-        # 标点夹在两侧文件名/数字字符之间时，可能是文件名、域名或数字的一部分。
-        if (
-            right in ".:："
-            and boundary + 1 < len(full)
-            and (left.isalnum() or left in "_-")
-            and (full[boundary + 1].isalnum() or full[boundary + 1] in "_-")
-        ) or (
-            left in ".,:："
-            and boundary >= 2
-            and (right.isalnum() or right in "_-")
-            and (full[boundary - 2].isalnum() or full[boundary - 2] in "_-")
-        ):
-            unsafe.add(boundary)
-    cleaned: list[str] = []
-    offset = 0
-    for index, part in enumerate(parts):
-        text = part
-        start = offset
-        end = offset + len(part)
-        offset = end
-        if index and start not in unsafe and head_clean_marks:
-            text = clean_segment_head(text, head_clean_marks)
-        if index + 1 < len(parts) and end not in unsafe and tail_clean_marks:
-            text = clean_segment_tail(text, tail_clean_marks)
-        cleaned.append(text)
-    return cleaned
-
-
 def split_and_clean_segments(
     segments: list[str],
     *,
-    head_clean_marks: str = "",
-    tail_clean_marks: str = "",
+    first_limit: int = MAX_SEGMENT_CHARS,
+    head_clean_marks: Marks = "",
+    tail_clean_marks: Marks = "",
+    strip_trailing_period: bool = False,
 ) -> list[str]:
-    """Respect the length limit, cleaning marks exposed only at new cut points."""
+    """硬切超长消息，只清理新切点两侧的符号。"""
     result: list[str] = []
+    limit = first_limit
+
+    def append(part: str) -> None:
+        nonlocal limit
+        result.append(part)
+        # 纯不可见片段会被跳过，首段额度留给清理后的第一段可见正文。
+        if limit < MAX_SEGMENT_CHARS and has_visible_text(part):
+            limit = MAX_SEGMENT_CHARS
+
     for segment in segments:
-        parts = split_oversized_segments([segment])
-        if len(parts) > 1 and (head_clean_marks or tail_clean_marks):
-            parts = _clean_split_parts(
-                parts,
+        if len(segment) <= limit:
+            append(segment)
+            continue
+
+        clean = None
+        if (
+            head_clean_marks
+            or tail_clean_marks
+            or (strip_trailing_period and "。" in segment)
+        ):
+            clean = _part_cleaner(
+                segment,
                 head_clean_marks=head_clean_marks,
                 tail_clean_marks=tail_clean_marks,
+                strip_trailing_period=strip_trailing_period,
             )
-        result.extend(parts)
+        spans = iter(mask_uncuttable_spans(segment))
+        span = next(spans, None)
+        start = 0
+        while len(segment) - start > limit:
+            window = segment[start : start + limit + 1]
+            length = _shift_boundary_off_grapheme(window, limit)
+            # 单个字形簇超过平台上限时仍需按上限发送。
+            end = start + (length or limit)
+            while span and span[1] <= end:
+                span = next(spans, None)
+            if (
+                span
+                and start < span[0] < end
+                and span[1] - span[0] <= MAX_SEGMENT_CHARS
+            ):
+                end = span[0]
+            append(clean(start, end) if clean else segment[start:end])
+            start = end
+        append(clean(start, len(segment)) if clean else segment[start:])
     return result
 
 
+def _part_cleaner(
+    full: str,
+    *,
+    head_clean_marks: Marks,
+    tail_clean_marks: Marks,
+    strip_trailing_period: bool,
+) -> Callable[[int, int], str]:
+    """按原文顺序清理硬切产生的边界。"""
+    spans = mask_uncuttable_spans(full, open_tails=True)
+    numbers = _NUMBER_RE.finditer(full)
+    number = next(numbers, None)
+    marks = _mark_entries((*head_clean_marks, *tail_clean_marks))
+    multi_marks = tuple(mark for mark in marks if len(mark) > 1)
+    cursor = 0
+    head_start: int | None = None
+
+    def clean(start: int, end: int) -> str:
+        nonlocal cursor, number, head_start
+        # 原文区间有序。跨段的区间留到它结束的那一段，切点两侧共用一次判定。
+        first = cursor
+        while cursor < len(spans) and spans[cursor][1] <= end:
+            cursor += 1
+        while number and number.end() <= end:
+            number = next(numbers, None)
+        clean_tail = (
+            end < len(full)
+            and (cursor == len(spans) or spans[cursor][0] >= end)
+            and (number is None or number.start() >= end)
+            and not _HARD_CUT_BOUNDARY_RE.match(full, end)
+        )
+        if head_start is not None:
+            start = head_start
+        next_head = end if clean_tail else None
+        if clean_tail and (hit := _crossing_mark(full, start, end, multi_marks)):
+            end, mark = hit
+            next_head = end + len(mark)
+        part = full[start:end]
+        if (
+            clean_tail
+            and strip_trailing_period
+            and (not cursor or spans[cursor - 1][1] < end)
+        ):
+            part = _strip_single_trailing_period(full, start, end)
+        if head_start is not None and head_clean_marks:
+            limit = spans[first][0] - start if first < len(spans) else len(part)
+            part = clean_segment_head(part, head_clean_marks, protected_start=limit)
+        if clean_tail and tail_clean_marks:
+            protected_end = _protected_tail_prefix(
+                full, spans[first:cursor], tail_clean_marks
+            )
+            # 段首清理可能缩短正文，按未变的右端点换算保护范围。
+            part = clean_segment_tail(
+                part,
+                tail_clean_marks,
+                protected_prefix=max(0, protected_end - (end - len(part))),
+            )
+        head_start = next_head
+        return part
+
+    return clean
+
+
 def strip_thinking_content(text: str) -> str:
-    if not text:
-        return ""
-    thinking_filter = _ThinkingFilter()
-    visible = thinking_filter.feed(text) + thinking_filter.finish()
-    visible = re.sub(r"\A(?:[ \t]*\r?\n)+", "", visible)
-    # 文首代码的缩进还会用于后续本地分段和再次过滤。
-    return visible.rstrip() if _INDENTED_LINE_RE.match(visible) else visible.strip()
+    if "<" in text:
+        thinking_filter = _ThinkingFilter()
+        text = thinking_filter.feed(text) + thinking_filter.finish()
+    visible = re.sub(rf"\A(?:[ \t]*{_LINE_ENDING})+", "", text)
+    # 开围栏的缩进决定 Markdown 从每行代码中移除多少空格。
+    if visible.startswith((" ", "\t")):
+        first = _LINE_BREAK_RE.split(visible, 1)[0]
+        if any(kind in {"code_block", "fence"} for kind, *_ in _markdown_blocks(first)):
+            return visible.rstrip()
+    return visible.strip()
 
 
-def extract_json_array_text(raw_text: str) -> str:
-    result_text = raw_text.strip()
-    candidates: list[str] = []
-    fenced_json = re.search(
-        r"```\s*json\s*(.*?)```",
-        result_text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if fenced_json is not None:
-        candidates.append(fenced_json.group(1).strip())
-    start = result_text.find("[")
-    end = result_text.rfind("]")
-    if start != -1 and end != -1 and start < end:
-        candidates.append(result_text[start : end + 1])
-    if "```" in result_text:
-        candidates.append(result_text.split("```", 1)[1].split("```", 1)[0].strip())
-    # 首个 "[" 之前若有别的 "["（对象包装、前缀引用），first..last 会拼成非法 JSON。
-    # 兜底再试一次最后一个 "["：放在 fence 之后，保留 fenced 数组的优先级。
-    last_start = result_text.rfind("[")
-    if last_start != -1 and end != -1 and last_start < end:
-        candidates.append(result_text[last_start : end + 1])
+_ARRAY_DECODER = json.JSONDecoder()
+_ARRAY_FENCE_RE = re.compile(r"```(.*?)```", flags=re.DOTALL)
+# [1] 一类引用不占用候选次数。
+_ARRAY_OPEN_RE = re.compile(r"\[(?!\s*\d+\s*\])")
 
-    for candidate in candidates:
+
+def _decode_model_array(raw_text: str) -> list[str]:
+    text = raw_text.strip()
+    # 解码失败会回扫前文计算行号，围栏和数组候选分别限次。
+    max_attempts = 32
+
+    def array_at(start: int) -> tuple[list[str], int]:
+        # 候选始于左方括号。语法错误只跳过该字符，解码成功则跳过整个数组。
+        items: list[Any]
         try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError, RecursionError):
-            continue
-        if isinstance(parsed, list):
-            return candidate
-    # 模型在数组后附一句说明（例如「完毕 [注]」）时，末个 "]" 会落在说明里。
-    # raw_decode 在数组真正结束处停止，不再要求后面没有别的文字。
-    decoder = json.JSONDecoder()
-    attempts = 0
-    for index, char in enumerate(result_text):
-        if char != "[":
-            continue
-        attempts += 1
-        if attempts > 32:
+            items, stop = _ARRAY_DECODER.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return [], start + 1
+        # 逐行返回的代码在跨段遮罩前还需保留缩进。
+        parts = [
+            part for item in items if isinstance(item, str) and (part := item.rstrip())
+        ]
+        return parts, stop
+
+    # 完整数组中的围栏和方括号属于消息正文。
+    if text.startswith("[") and text.endswith("]"):
+        items, stop = array_at(0)
+        if stop == len(text):
+            return items
+
+    def array_in(begin: int, end: int) -> list[str]:
+        # 前文可能有示例数组，末个候选必须覆盖最后的右括号。
+        last = text.rfind("[", begin, end)
+        if last != text.find("[", begin, end):
+            items, stop = array_at(last)
+            if items and stop == text.rfind("]", begin, end) + 1:
+                return items
+        for _ in range(max_attempts):
+            match = _ARRAY_OPEN_RE.search(text, begin, end)
+            if not match:
+                break
+            items, begin = array_at(match.start())
+            if items:
+                return items
+        return []
+
+    # 跳过数组正文中的反引号，优先选带 json 标记的围栏。
+    cursor = attempts = 0
+    fenced: list[str] = []
+    for _ in range(max_attempts):
+        match = _ARRAY_FENCE_RE.search(text, cursor)
+        if not match:
             break
-        try:
-            parsed, end = decoder.raw_decode(result_text, index)
-        except (json.JSONDecodeError, TypeError, RecursionError):
+        while attempts < max_attempts:
+            opening = _ARRAY_OPEN_RE.search(text, cursor, match.start())
+            if not opening:
+                break
+            _, cursor = array_at(opening.start())
+            attempts += 1
+        if cursor > match.start():
             continue
-        if isinstance(parsed, list):
-            return result_text[index:end]
-    return result_text
+        cursor = match.end()
+        body = match[1].lstrip()
+        if body[:4].lower() == "json":
+            if result := array_in(*match.span(1)):
+                return result
+        elif not fenced and body.startswith("["):
+            fenced = array_in(*match.span(1))
+    return fenced or array_in(0, len(text))
+
+
+def _bracket_end(text: str, start: int) -> int | None:
+    """从左括号开始，只匹配同类括号的嵌套。"""
+    opening = text[start]
+    closing = _CLOSING_BRACKETS[opening]
+    depth = 1
+    for index in range(start + 1, len(text)):
+        if text[index] == opening:
+            depth += 1
+        elif text[index] == closing:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
 
 
 def is_action_only_text(text: str) -> bool:
-    stripped = text.strip()
-    if len(stripped) < 2:
-        return False
-
-    for open_bracket, close_bracket in BRACKET_PAIRS:
-        if not stripped.startswith(open_bracket) or not stripped.endswith(
-            close_bracket
-        ):
-            continue
-        depth = 0
-        for index, char in enumerate(stripped):
-            if char == open_bracket:
-                depth += 1
-            elif char == close_bracket:
-                depth -= 1
-                if depth == 0:
-                    return index == len(stripped) - 1
-    return False
+    text = text.strip()
+    return text[:1] in _CLOSING_BRACKETS and _bracket_end(text, 0) == len(text)
 
 
 def has_unbalanced_brackets(text: str) -> bool:
-    """仅当左括号多于右括号（含未闭合）时判定为不均衡。
-
-    右括号过剩（模型多输出的孤立右括号、`:)` 类表情）不需要向后合并段来配平，
-    判为不均衡会把后续所有段粘成一条。
-    """
-    for open_bracket, close_bracket in BRACKET_PAIRS:
-        depth = 0
-        for char in text:
-            if char == open_bracket:
-                depth += 1
-            elif char == close_bracket:
-                depth -= 1
-        if depth > 0:
-            return True
-    return False
+    """只配平多出的左括号，避免把 :) 后面的正文粘在一起。"""
+    return any(text.count(left) > text.count(right) for left, right in BRACKET_PAIRS)
 
 
 def merge_segments_balancing_brackets(segments: list[str]) -> list[str]:
-    if not segments:
-        return list(segments)
+    if len(segments) < 2:
+        return segments.copy()
 
     merged: list[str] = []
     buffer = ""
     for segment in segments:
-        buffer = buffer + segment if buffer else segment
+        buffer += segment
         if not has_unbalanced_brackets(buffer):
             merged.append(buffer)
             buffer = ""
-
     if buffer:
         merged.append(buffer)
-
     return merged
 
 
 def split_text_at_brackets(text: str) -> list[str]:
-    if not text:
-        return []
-
     parts: list[str] = []
-    buffer: list[str] = []
-    index = 0
-    while index < len(text):
-        char = text[index]
-        matched_pair: tuple[str, str] | None = None
-        for open_bracket, close_bracket in BRACKET_PAIRS:
-            if char == open_bracket:
-                matched_pair = (open_bracket, close_bracket)
-                break
-
-        if matched_pair is None:
-            buffer.append(char)
-            index += 1
-            continue
-
-        open_bracket, close_bracket = matched_pair
-        depth = 1
-        scan_index = index + 1
-        while scan_index < len(text) and depth > 0:
-            if text[scan_index] == open_bracket:
-                depth += 1
-            elif text[scan_index] == close_bracket:
-                depth -= 1
-            scan_index += 1
-
-        if depth != 0:
-            buffer.append(text[index:])
-            index = len(text)
+    start = 0
+    while match := _OPEN_BRACKET_RE.search(text, start):
+        opening = match.start()
+        end = _bracket_end(text, opening)
+        if end is None:
             break
-        while scan_index < len(text) and (
-            _shift_boundary_off_grapheme(text, scan_index) != scan_index
-        ):
-            scan_index += 1
-
-        if buffer:
-            parts.append("".join(buffer))
-            buffer = []
-        parts.append(text[index:scan_index])
-        index = scan_index
-
-    if buffer:
-        parts.append("".join(buffer))
-
+        while _shift_boundary_off_grapheme(text, end, masked=True) != end:
+            end += 1
+        if start < opening:
+            parts.append(text[start:opening])
+        parts.append(text[opening:end])
+        start = end
+    if start < len(text):
+        parts.append(text[start:])
     return parts
 
 
-# ── 内部管道 stage（不对外暴露）──────────────────────────────
-
-
-def _stage_bracket(segments: list[str]) -> list[str]:
-    """对每段在括号边界拆分；括号整体不拆。"""
-    result: list[str] = []
-    for seg in segments:
-        for part in split_text_at_brackets(seg):
-            p = part.strip()
-            if p:
-                result.append(p)
-    return result
-
-
-def _stage_lines(segments: list[str]) -> list[str]:
-    """对每段按换行拆分；action-only 段保持完整。"""
-    result: list[str] = []
-    for seg in segments:
-        s = seg.strip()
-        if not s:
-            continue
-        if is_action_only_text(s):
-            result.append(s)
-            continue
-        lines = [
-            line.strip() for line in re.split(r"(?:\r\n|\r|\n)+", s) if line.strip()
-        ]
-        result.extend(lines)
-    return result
-
-
-def _stage_sentences(segments: list[str]) -> list[str]:
-    """对每段按句读符拆分；action-only 段保持完整。"""
-    result: list[str] = []
-    for seg in segments:
-        if is_action_only_text(seg):
-            result.append(seg)
-            continue
-        # 段首句读符无法被 SENTENCE_BOUNDARY_RE 匹配（匹配必须以非句读符开头），
-        # 先剥离再拼回首句，否则这些字符会被静默丢弃。
-        rest = seg.lstrip(STRONG_BOUNDARY_MARKS)
-        leading_marks = seg[: len(seg) - len(rest)]
-        sentences: list[str] = []
-        start = 0
-        for match in SENTENCE_BOUNDARY_RE.finditer(rest):
-            if match.end() == len(rest):
-                break
-            boundary = _shift_boundary_off_grapheme(rest, match.end())
-            if boundary <= start:
+def _split_lines(segments: list[str], split_sentences: bool) -> list[str]:
+    """括号内的动作独立成段，保留其中的换行。"""
+    bracket_marks = DEFAULT_TAIL_CLEAN_MARKS + STRONG_BOUNDARY_MARKS
+    lines: list[str] = []
+    for segment in segments:
+        for part in split_text_at_brackets(segment):
+            if is_action_only_text(part):
+                lines.append(part.strip())
                 continue
-            sentence = rest[start:boundary].strip()
-            if sentence:
-                sentences.append(sentence)
-            start = boundary
-        if start < len(rest):
-            sentence = rest[start:].strip()
-            if sentence:
-                sentences.append(sentence)
-        if not sentences:
-            if seg:
-                result.append(seg)
-            continue
-        sentences[0] = leading_marks + sentences[0]
-        result.extend(sentences)
-    return result
+            for line in _LINE_BREAK_RE.split(part):
+                line = line.strip()
+                # 标点随括号段保留，让清理和工具去重沿用原文段界。
+                if (
+                    line
+                    and line[0] in bracket_marks
+                    and lines
+                    and is_action_only_text(lines[-1].rstrip(bracket_marks))
+                ):
+                    end = 0
+                    while end < len(line) and line[end] in bracket_marks:
+                        # 连续句点的末尾不作为小数或文件名的开头。
+                        if not line.endswith(".", 0, end) and _HEAD_CONTENT_RE.match(
+                            line, end
+                        ):
+                            break
+                        end += 1
+                        while _shift_boundary_off_grapheme(line, end) != end:
+                            end += 1
+                    lines[-1] += line[:end]
+                    line = line[end:].lstrip()
+                if not line:
+                    continue
+                if split_sentences:
+                    lines.extend(_split_sentences(line))
+                else:
+                    lines.append(line)
+    return lines
 
 
-def split_text_locally(
+_STRAIGHT_QUOTES = "\"'"
+_PAIRED_MARKS = ("**", "__", *_STRAIGHT_QUOTES)
+_APOSTROPHE_RE = re.compile(
+    r"(?<=[a-z])'(?=[a-z])|(?<=s)'(?=\s+[a-z])", re.IGNORECASE | re.ASCII
+)
+
+
+def _odd_mark_count(text: str, mark: str) -> bool:
+    count = text.count(mark)
+    if mark == "'" and count:
+        # don't 和 students' books 里的撇号不参与引号配对。
+        count -= len(_APOSTROPHE_RE.findall(text))
+    return count % 2 == 1
+
+
+def _track_marks(opened: set[str], text: str) -> None:
+    for mark in _PAIRED_MARKS:
+        if mark in text and _odd_mark_count(text, mark):
+            opened ^= {mark}
+
+
+def _extend_sentence_end(
     text: str,
+    end: int,
     *,
-    max_segments: int,
-    split_long: bool = True,
-    strip_trailing_period: bool = True,
+    start: int = 0,
+    open_marks: set[str] | frozenset[str] = frozenset(),
+    mark_pairs: frozenset[str] = frozenset(),
+    next_char: str = "",
+) -> int:
+    while end < len(text):
+        mark = text[end] if text[end] in _STRAIGHT_QUOTES else text[end : end + 2]
+        if (
+            text[end] in _CLOSING_BOUNDARY_MARKS
+            or text[end - 1 : end + 1] in mark_pairs
+        ):
+            end += 1
+        elif mark in _PAIRED_MARKS and (
+            _odd_mark_count(text[start:end], mark) != (mark in open_marks)
+            or (len(mark) == 2 and not (text[end + 2 : end + 3] or next_char).strip())
+        ):
+            end += len(mark)
+        else:
+            break
+    return end
+
+
+def _split_sentences(line: str) -> list[str]:
+    # 匹配从正文开始，段首的句读符随首句保留。
+    rest = line.lstrip(STRONG_BOUNDARY_MARKS)
+    if not rest or is_action_only_text(line):
+        return [line]
+
+    prefix = line[: len(line) - len(rest)]
+    sentences: list[str] = []
+    open_marks: set[str] = set()
+    start = 0
+    for match in SENTENCE_BOUNDARY_RE.finditer(rest):
+        end = _extend_sentence_end(
+            rest, match.end(), start=start, open_marks=open_marks
+        )
+        end = _shift_boundary_off_grapheme(rest, end, masked=True)
+        if end <= start:
+            continue
+        sentence = rest[start:end].strip()
+        if sentence:
+            sentences.append(prefix + sentence)
+            _track_marks(open_marks, sentence)
+            prefix = ""
+        start = end
+    return sentences
+
+
+def _split_segments(
+    segments: list[str], *, split_sentences: bool, max_segments: int | None
 ) -> list[str]:
+    text = "".join(segments)
+    escape = next((char for char in _MASK_ESCAPES if char not in text), None)
+    if escape is None:
+        return segments
+
+    atoms: list[str] = []
+    marker = next((char for char in "\ufdd0\ufdd1\x01\x02" if char not in text), None)
+    if len(segments) > 1 and marker:
+        # 逐行返回的围栏和表格需整体遮罩。还原时保留换行，去掉人工段界。
+        combined = _join_model_segments(segments, marker)
+        masked = _mask_atoms(combined, atoms, escape).split(marker + "\n")
+        atoms = [atom.replace(marker, "") for atom in atoms]
+    else:
+        masked = [_mask_atoms(segment, atoms, escape) for segment in segments]
+
+    lines = _split_lines(merge_segments_balancing_brackets(masked), split_sentences)
+    capped = cap_segments(lines, max_segments=max_segments, joiner="\n")
+    return [_unmask_atoms(segment, atoms, escape) for segment in capped]
+
+
+def split_text_locally(text: str, *, max_segments: int | None = None) -> list[str]:
     cleaned = strip_thinking_content(text)
     if not cleaned:
         return []
-
-    # URL 与代码块要先遮罩再做所有 stage：括号 stage 会把 URL 里的 () 当成结构拆开，
-    # 行 stage 会把代码块逐行拆碎并抹掉缩进
-    atoms: list[str] = []
-    escape = _pick_escape_char([cleaned])
-    if escape is None:
-        return split_oversized_segments([cleaned]) if split_long else [cleaned]
-    masked = _mask_atoms(_escape_placeholder_chars(cleaned, escape), atoms)
-    pipeline = cap_segments(
-        _stage_sentences(_stage_lines(_stage_bracket([masked]))),
-        max_segments=max_segments,
-        joiner="\n",
-    )
-    if strip_trailing_period:
-        pipeline = _strip_trailing_periods(pipeline)
-    restored = [
-        _unescape_placeholder_chars(_unmask_atoms(segment, atoms), escape)
-        for segment in pipeline
-    ]
-    return split_oversized_segments(restored) if split_long else restored
+    return _split_segments([cleaned], split_sentences=True, max_segments=max_segments)
 
 
 def same_content(
@@ -1591,111 +1681,131 @@ def same_content(
     text: str,
     *,
     tail_clean_enabled: bool = False,
-    tail_clean_marks: str = DEFAULT_TAIL_CLEAN_MARKS,
+    tail_clean_marks: Marks = DEFAULT_TAIL_CLEAN_MARKS,
+    head_clean_marks: Marks = "",
+    source_segments: list[str] | None = None,
 ) -> bool:
     """只允许在分段边界省略配置准许清理的标点。
 
-    段界处允许空白增删，段内不能吞掉原文已有的空白；代码、链接和表格的
-    内容与空白必须完全一致。未启用自定义清理时，沿用省略单个句末「。」的规则。
+    段界处允许空白增删，段内只允许归一化已有的空白。代码、链接和表格的
+    内容与空白必须完全一致。校验通过时可同时取回含原始句读和空白的各段。
     """
-    source_atoms = [
-        text[start:end].rstrip("\r\n") for start, end in mask_uncuttable_spans(text)
-    ]
-    result_atoms = [
-        segment[start:end].rstrip("\r\n")
-        for segment in segments
-        for start, end in mask_uncuttable_spans(segment)
-    ]
-    if result_atoms != source_atoms:
-        return False
-    if [
-        match.group(0) for segment in segments for match in _NUMBER_RE.finditer(segment)
-    ] != [match.group(0) for match in _NUMBER_RE.finditer(text)]:
-        return False
 
-    source = [(index, char) for index, char in enumerate(text) if not char.isspace()]
-    tail_entries = tuple(
-        entry
-        for mark in (_mark_entries(tail_clean_marks) if tail_clean_enabled else ())
-        if (entry := tuple(char for char in mark if not char.isspace()))
-    )
-    cursor = 0
+    def atoms(parts: list[str]) -> list[str]:
+        return [
+            part[start:end].rstrip("\r\n")
+            for part in parts
+            for start, end in mask_uncuttable_spans(part)
+        ]
+
+    if atoms(segments) != atoms([text]):
+        return False
+    for pattern in (_NUMBER_RE, _ASCII_EXTENSION_RE, _FILENAME_STEM_RE):
+        matches = [item for part in segments for item in pattern.findall(part)]
+        if matches != pattern.findall(text):
+            return False
+
+    tail_entries = _mark_entries(tail_clean_marks) if tail_clean_enabled else ()
+    clean_marks = _mark_entries((*head_clean_marks, *tail_entries))
+    multi_marks = tuple(mark for mark in clean_marks if len(mark) > 1)
+    originals = []
+    # end 是正文结束处，cursor 越过其后空白，指向下一个待比对的字符。
+    spaces = re.compile(r"\s*")
+    cursor = spaces.match(text).end()
     for index, segment in enumerate(segments):
-        previous_was_space = False
-        first_in_segment = True
-        for char in segment:
-            if char.isspace():
-                previous_was_space = True
-                continue
-            if cursor >= len(source) or source[cursor][1] != char:
+        start = end = cursor
+        previous_end = 0
+        for match in re.finditer(r"\S+", segment):
+            word = match[0]
+            if not text.startswith(word, cursor):
                 return False
-            if not first_in_segment:
-                source_gap = source[cursor][0] > source[cursor - 1][0] + 1
-                # 允许模型补空白（换行/空格归一化），但不能吞掉原文已有的词间空白。
-                if source_gap and not previous_was_space:
-                    return False
-            cursor += 1
-            previous_was_space = False
-            first_in_segment = False
+            # 段内只能归一化已有的空白。换行可来自合并前的段界。
+            if (
+                previous_end
+                and end == cursor
+                and "\n" not in segment[previous_end : match.start()]
+            ):
+                return False
+            end = cursor + len(word)
+            cursor = spaces.match(text, end).end()
+            previous_end = match.end()
+
         next_char = (
-            next(
-                (char for char in segments[index + 1] if not char.isspace()),
-                None,
-            )
-            if index + 1 < len(segments)
-            else None
+            segments[index + 1].lstrip()[:1] if index + 1 < len(segments) else ""
         )
         if tail_clean_enabled:
-            while cursor < len(source):
-                matched = next(
-                    (
-                        entry
-                        for entry in tail_entries
-                        if entry[0] != next_char
-                        and tuple(char for _, char in source[cursor : cursor + len(entry)])
-                        == entry
-                    ),
-                    None,
-                )
-                if matched is None:
-                    break
-                cursor += len(matched)
-        elif cursor < len(source) and source[cursor][1] == "。" and next_char != "。":
-            cursor += 1
-    if cursor != len(source):
+            # 先留出下段首字符，再从右核对省略的完整条目。空白只可夹在条目之间。
+            limit = cursor
+            while cursor < len(text) and text[cursor] != next_char:
+                if not text[cursor].isspace():
+                    end = cursor + 1
+                cursor += 1
+            right = end
+            while right > limit:
+                if text[right - 1].isspace():
+                    right -= 1
+                    continue
+                left = _tail_entry_start(text, right, tail_entries, limit)
+                if left is None:
+                    return False
+                right = left
+        elif next_char != "。" and text.startswith("。", cursor):
+            end = cursor + 1
+            cursor = spaces.match(text, end).end()
+
+        if start == end:
+            continue
+        # 模型可能省略段末符号，按原文判断文件名和路径切点。
+        if _FILENAME_BOUNDARY_RE.match(text, end):
+            return False
+        if source_segments is not None:
+            # 代码缩进已随受保护区间校验，段间其余空白沿用分段规则。
+            indent = segment.removesuffix(segment.lstrip())
+            # 原文中跨段的清理项归到启用的一端，两端都启用时随前段。
+            if (
+                originals
+                and multi_marks
+                and not originals[-1].endswith(multi_marks)
+                and not text.startswith(multi_marks, start, end)
+            ):
+                begin = start - len(originals[-1])
+                if hit := _crossing_mark(text, begin, start, multi_marks):
+                    pos, mark = hit
+                    # 逐字拆开的符号先收齐，等最后一段再决定归属。
+                    if mark in tail_entries or pos + len(mark) > end:
+                        cut = min(end, pos + len(mark))
+                        originals[-1] += text[start:cut]
+                        start = cut
+                    else:
+                        originals[-1] = originals[-1][: pos - start]
+                        start = pos
+            # 模型可能把同一串句号拆进后续段，先按原文归回上段再判断段尾。
+            if (
+                not tail_clean_enabled
+                and originals
+                and (text[start - 1] == "。" or text.startswith("。。", start))
+                and (periods := _BOUNDARY_PERIODS_RE.match(text, start, end))
+            ):
+                cut = periods.end()
+                # 只向右补齐末个句号的字素，逐对检查避免反复回扫附加符号。
+                while cut < end and not _shift_boundary_off_grapheme(
+                    text[cut - 1 : cut + 1], 1
+                ):
+                    cut += 1
+                originals[-1] += text[start:cut]
+                start = cut
+            if start < end:
+                originals.append(indent + text[start:end])
+    if cursor != len(text):
         return False
     # 段界不能落在组合 emoji、国旗或附加符号的字素簇内部。
-    nonempty = [segment for segment in segments if segment.strip()]
+    nonempty = filter(None, map(str.strip, segments))
     for left, right in pairwise(nonempty):
-        left_part = left.rstrip()
-        right_part = right.lstrip()
-        if (
-            left_part
-            and right_part
-            and _shift_boundary_off_grapheme(left_part + right_part, len(left_part))
-            != len(left_part)
-        ):
+        if _shift_boundary_off_grapheme(left + right, len(left)) != len(left):
             return False
+    if source_segments is not None:
+        source_segments.extend(originals)
     return True
-
-
-def normalize_segments(segments: Any, *, max_segments: int) -> list[str]:
-    if not isinstance(segments, list):
-        raise ValueError("模型返回的分段结果不是列表")
-
-    normalized_segments = []
-    for segment in segments:
-        if not isinstance(segment, str):
-            continue
-        # 保留行首缩进：模型可能把围栏代码逐行放进数组，统一遮罩前需要这些空格。
-        # 普通消息的边缘空白仍会在后续行 stage 清掉。
-        normalized_segment = segment.rstrip()
-        if normalized_segment:
-            normalized_segments.append(normalized_segment)
-    if not normalized_segments:
-        raise ValueError("模型返回的分段结果为空")
-
-    return cap_segments(normalized_segments, max_segments=max_segments, joiner="\n")
 
 
 def build_segmentation_prompt(
@@ -1704,12 +1814,12 @@ def build_segmentation_prompt(
     max_segments: int,
     *,
     tail_clean_enabled: bool = False,
-    tail_clean_marks: str = DEFAULT_TAIL_CLEAN_MARKS,
+    tail_clean_marks: Marks = DEFAULT_TAIL_CLEAN_MARKS,
 ) -> str:
     style_guide = STYLE_GUIDES[style]
     if tail_clean_enabled:
         punctuation_rule = (
-            f"只可以省略每条消息末尾的这些符号「{tail_clean_marks}」；其他标点必须保留；"
+            f"只可以省略每条消息末尾的这些符号「{''.join(tail_clean_marks)}」；其他标点必须保留；"
             if tail_clean_marks
             else "所有标点必须原样保留；"
         ) + "句中的标点、数字、代码和链接必须原样保留"
@@ -1738,53 +1848,12 @@ def build_segmentation_prompt(
 
 
 def parse_segments_from_model_output(
-    raw_text: str,
-    *,
-    max_segments: int,
-    split_long: bool = True,
-    strip_trailing_period: bool = True,
+    raw_text: str, *, max_segments: int | None = None
 ) -> list[str]:
-    try:
-        json_text = extract_json_array_text(raw_text)
-        segments = json.loads(json_text)
-        normalized = normalize_segments(segments, max_segments=max_segments)
-    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
-        raise SegmentationParseError("模型返回的分段结果无法解析") from exc
-
-    # 与本地路径同因：代码块里的 () 会被括号配平拆碎、换行会被行 stage 拆碎
-    atoms: list[str] = []
-    escape = _pick_escape_char(normalized)
-    if escape is None:
-        return split_oversized_segments(normalized) if split_long else normalized
-    # 模型有时会把围栏/表格逐行放进数组；先拼回一份带行分隔的文本，才能跨元素
-    # 识别这些不可拆原子。私有 marker 保留数组边界，括号配平时只移除人工换行。
-    marker = _pick_segment_boundary_marker(normalized, escape)
-    if marker is None:
-        masked_segments = [
-            _mask_atoms(_escape_placeholder_chars(segment, escape), atoms)
-            for segment in normalized
-        ]
-    else:
-        combined = _join_model_segments(normalized, marker)
-        masked_combined = _mask_atoms(
-            _escape_placeholder_chars(combined, escape),
-            atoms,
-        )
-        # marker 落进代码块/表格等原子时会随原子保存；它只是数组边界，恢复原子
-        # 前应去掉，原子内部真实换行仍保留。
-        atoms[:] = [atom.replace(marker, "") for atom in atoms]
-        masked_segments = masked_combined.split(f"{marker}\n")
-    balanced = merge_segments_balancing_brackets(masked_segments)
-    pipeline = cap_segments(
-        _stage_lines(_stage_bracket(balanced)), max_segments=max_segments, joiner="\n"
-    )
-    if strip_trailing_period:
-        pipeline = _strip_trailing_periods(pipeline)
-    restored = [
-        _unescape_placeholder_chars(_unmask_atoms(segment, atoms), escape)
-        for segment in pipeline
-    ]
-    return split_oversized_segments(restored) if split_long else restored
+    segments = _decode_model_array(raw_text)
+    if not segments:
+        raise SegmentationParseError("模型返回的分段结果无法解析")
+    return _split_segments(segments, split_sentences=False, max_segments=max_segments)
 
 
 def calculate_send_delay(

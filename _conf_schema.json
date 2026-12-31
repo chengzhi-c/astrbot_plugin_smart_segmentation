@@ -116,7 +116,7 @@
   "streaming_compat_enabled": {
     "type": "bool",
     "description": "启用流式兼容模式",
-    "hint": "开启后，AstrBot 流式输出会按标点、换行和长度实时拆段。Telegram、QQ 官方 C2C 私聊（含 Webhook）和飞书按段发送，WebChat 追加到同一条消息；企业微信智能机器人由插件分段但不加分段标记，由宿主合并发送；钉钉沿用宿主处理。",
+    "hint": "按标点、换行和长度实时拆分流式回复。Telegram 按段发送。飞书从 AstrBot 4.21.0 起每段一张卡片，4.19.5 至 4.20.1 共用一张卡片，更早版本整条发送。QQ 官方 C2C 私聊（含 Webhook）在 AstrBot 4.28.1 及以上按段发送，旧版沿用宿主原始流，可能漏发结束帧。WebChat 追加到同一条消息。企业微信智能机器人由宿主合并发送。钉钉沿用宿主处理。",
     "default": false
   },
   "streaming_min_chars": {
